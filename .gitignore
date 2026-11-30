@@ -1,0 +1,6 @@
+*.json
+!manifest.json
+!package.json
+*.jsonl
+*.pdf
+*.zip

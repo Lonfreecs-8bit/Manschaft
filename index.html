@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0D0F12">
+<meta name="color-scheme" content="dark light">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Manschaft">
+<meta name="description" content="Entraînement aux examens L1 Allemand LLCER L.AS : vocabulaire, grammaire, civilisation, littérature, examens blancs. Hors-ligne.">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<script>
+/* Applique les préférences d'apparence avant le premier affichage (évite tout clignotement). */
+(function () {
+  try {
+    var p = JSON.parse(localStorage.getItem('manschaft-prefs') || '{}'), d = document.documentElement;
+    if (p.theme === 'dark' || p.theme === 'light') d.dataset.theme = p.theme;
+    d.dataset.accent = ['glace', 'bleu', 'violet', 'rose', 'vert', 'ambre', 'graphite'].indexOf(p.accent) >= 0 ? p.accent : 'glace';
+    d.dataset.nav = ['auto', 'side', 'bottom'].indexOf(p.nav) >= 0 ? p.nav : 'auto';
+    if (window.innerWidth >= 1000) d.dataset.wide = '';
+  } catch (e) { document.documentElement.dataset.accent = 'glace'; document.documentElement.dataset.nav = 'auto'; }
+})();
+</script>
+<link rel="preload" href="fonts/inter-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="app.css">
+<title>Manschaft</title>
+</head>
+<body>
+<div id="app">
+  <aside id="side" aria-label="Navigation principale"></aside>
+  <main id="view" tabindex="-1"></main>
+</div>
+<nav id="tabs" aria-label="Navigation"></nav>
+<div id="overlay"></div>
+<div id="toast" role="status"></div>
+<div id="sr" class="sr" aria-live="polite"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
