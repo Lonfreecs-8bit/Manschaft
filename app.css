@@ -125,3 +125,62 @@ a.hstreak:hover { background: var(--s2); }
 .trbox.err { border-left-color: var(--wa); color: var(--mut); font-size: 17px; white-space: normal; }
 .poemtext + .trbox { margin: 0; border-radius: 0 0 12px 12px; border-top: 1px solid var(--line); }
 .row.wrap .chips, .row .chips { margin-bottom: 0; }
+
+/* ---------- écran d'ouverture ---------- */
+#splash { position: fixed; inset: 0; z-index: 200; overflow: hidden; background: var(--bg); color: var(--tx); display: grid; grid-template-rows: 1fr auto; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); cursor: pointer; -webkit-user-select: none; user-select: none; }
+html[data-splash="off"] #splash { display: none; }
+#splash.out { opacity: 0; transform: scale(1.05); filter: blur(8px); transition: opacity 520ms var(--ease-out), transform 560ms var(--ease-out), filter 520ms var(--ease-out); pointer-events: none; }
+/* lumières qui dérivent lentement (dégradés, pas de flou coûteux) */
+.sp-bg i { position: absolute; width: 70vmax; height: 70vmax; border-radius: 50%; background: radial-gradient(closest-side, color-mix(in srgb, var(--acc) 34%, transparent), transparent 72%); opacity: .75; will-change: transform; }
+.sp-a1 { left: -22vmax; top: -26vmax; animation: spdrift1 14s ease-in-out infinite alternate; }
+.sp-a2 { right: -26vmax; bottom: -30vmax; background: radial-gradient(closest-side, color-mix(in srgb, var(--ok) 22%, transparent), transparent 72%) !important; animation: spdrift2 17s ease-in-out infinite alternate; }
+.sp-a3 { left: 20vw; top: 30vh; width: 40vmax !important; height: 40vmax !important; opacity: .4 !important; animation: spdrift3 11s ease-in-out infinite alternate; }
+@keyframes spdrift1 { to { transform: translate(14vmax, 10vmax) scale(1.12); } }
+@keyframes spdrift2 { to { transform: translate(-12vmax, -8vmax) scale(1.18); } }
+@keyframes spdrift3 { to { transform: translate(-10vw, 12vh) scale(.82); } }
+/* mots allemands qui montent doucement */
+.sp-words span { position: absolute; left: var(--x); bottom: -8%; font: 600 var(--s) var(--font); color: var(--tx); opacity: 0; letter-spacing: -.01em; animation: spfloat var(--t) var(--d) linear infinite; will-change: transform, opacity; }
+@keyframes spfloat { 0% { transform: translateY(0); opacity: 0; } 12% { opacity: .13; } 80% { opacity: .1; } 100% { transform: translateY(-112vh); opacity: 0; } }
+.sp-mid { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 24px; gap: 4px; }
+/* emblème : l'anneau se trace, l'étoile s'allume, un halo respire */
+.sp-markwrap { position: relative; width: clamp(104px, 18vmin, 150px); aspect-ratio: 1; margin-bottom: 18px; display: grid; place-items: center; }
+.sp-halo { position: absolute; inset: -30%; border-radius: 50%; background: radial-gradient(closest-side, color-mix(in srgb, var(--acc) 45%, transparent), transparent 70%); animation: sphalo 2.6s 1s ease-in-out infinite, spin 700ms 700ms var(--ease-out) backwards; }
+@keyframes sphalo { 0%, 100% { transform: scale(.85); opacity: .55; } 50% { transform: scale(1.12); opacity: 1; } }
+.sp-mark { position: relative; width: 100%; height: 100%; overflow: visible; }
+.sp-ring { stroke: var(--acc); stroke-width: 3.5; stroke-linecap: round; stroke-dasharray: 1; stroke-dashoffset: 0; transform: rotate(-90deg); transform-origin: 60px 60px; animation: spdraw 1100ms 120ms cubic-bezier(.5, 0, .2, 1) backwards; }
+@keyframes spdraw { from { stroke-dashoffset: 1; } }
+.sp-star { fill: var(--acc); stroke: var(--acc); stroke-width: 3; stroke-linejoin: round; transform-origin: 60px 60px; animation: spstar 760ms 800ms var(--spring) backwards, spglint 3.2s 1.8s ease-in-out infinite; }
+@keyframes spstar { from { opacity: 0; transform: scale(.2) rotate(-70deg); } }
+@keyframes spglint { 0%, 100% { transform: scale(1) rotate(0); } 50% { transform: scale(1.06) rotate(6deg); } }
+@keyframes spin { from { opacity: 0; transform: scale(.4); } }
+/* titre lettre à lettre : flou → net */
+.sp-title { font: 700 clamp(38px, 8vmin, 64px)/1.05 var(--font); letter-spacing: -.035em; margin: 0; display: flex; }
+.sp-title span { display: inline-block; animation: spletter 700ms calc(900ms + var(--i) * 60ms) var(--ease-out) backwards; }
+@keyframes spletter { from { opacity: 0; transform: translateY(22px) scale(.9); filter: blur(10px); } }
+.sp-sub { margin: 8px 0 0; color: var(--mut); font-size: 18px; letter-spacing: .12em; text-transform: uppercase; font-weight: 600; animation: spup 700ms 1700ms var(--ease-out) backwards; }
+.sp-hello, .sp-word { margin: 0; min-height: 1.4em; opacity: 0; transform: translateY(8px); transition: opacity 500ms var(--ease-out), transform 500ms var(--ease-out); }
+.sp-hello { margin-top: 22px; font-size: 21px; font-weight: 600; } .sp-word { margin-top: 6px; color: var(--mut); font-size: 17px; max-width: 34em; }
+.sp-word b { color: var(--tx); font-weight: 600; }
+.sp-hello.on, .sp-word.on { opacity: 1; transform: none; } .sp-word.on { transition-delay: 180ms; }
+@keyframes spup { from { opacity: 0; transform: translateY(10px); } }
+/* pied : astuce, barre, invitation à passer */
+.sp-foot { position: relative; display: flex; flex-direction: column; align-items: center; gap: 14px; padding: 0 24px 34px; }
+.sp-tip { margin: 0; min-height: 2.8em; max-width: 30em; text-align: center; font-size: 17px; line-height: 1.4; color: var(--mut); }
+.sp-tip::before { content: "Astuce · "; color: var(--acc); font-weight: 700; }
+.sp-tip.in { animation: sptip 520ms var(--ease-out) backwards; }
+@keyframes sptip { from { opacity: 0; transform: translateY(8px); } }
+.sp-bar { width: min(340px, 70vw); height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.sp-bar i { display: block; height: 100%; border-radius: 2px; background: linear-gradient(90deg, var(--acc), var(--ok)); transform-origin: left; transform: scaleX(0); }
+.sp-skip { margin: 0; font-size: 14px; color: var(--dim); animation: spup 600ms 900ms backwards; }
+@media (hover: hover) { .sp-skip { font-size: 0; } .sp-skip::after { content: "Cliquez ou appuyez sur Entrée pour passer"; font-size: 14px; } }
+/* version courte : sans mots flottants, titre immédiat */
+#splash.short .sp-words, #splash.quiet .sp-words { display: none; }
+#splash.short .sp-ring { animation-duration: 500ms; animation-delay: 0s; } #splash.short .sp-star { animation-delay: 300ms; }
+#splash.short .sp-title span { animation-delay: calc(250ms + var(--i) * 30ms); animation-duration: 450ms; } #splash.short .sp-sub { animation-delay: 700ms; }
+/* animations réduites : tout est posé, rien ne bouge */
+#splash.quiet *, #splash.quiet { animation: none !important; transition: none !important; }
+@media (prefers-reduced-motion: reduce) { #splash * { animation: none !important; } }
+/* l'app arrive dans le sillage de l'écran qui s'efface */
+#app.enter { animation: appin 520ms var(--ease-out) backwards; }
+@keyframes appin { from { opacity: 0; transform: translateY(12px) scale(.992); } }
+@media (max-height: 520px) { .sp-markwrap { width: 72px; margin-bottom: 8px; } .sp-hello { margin-top: 10px; } .sp-tip { min-height: 2.4em; } .sp-foot { padding-bottom: 14px; gap: 8px; } }

@@ -21,8 +21,9 @@
     if (p.theme === 'dark' || p.theme === 'light') d.dataset.theme = p.theme;
     d.dataset.accent = ['glace', 'bleu', 'violet', 'rose', 'vert', 'ambre', 'graphite'].indexOf(p.accent) >= 0 ? p.accent : 'glace';
     d.dataset.nav = ['auto', 'side', 'bottom'].indexOf(p.nav) >= 0 ? p.nav : 'auto';
+    d.dataset.splash = ['full', 'short', 'off'].indexOf(p.splash) >= 0 ? p.splash : 'full';
     if (window.innerWidth >= 1000) d.dataset.wide = '';
-  } catch (e) { document.documentElement.dataset.accent = 'glace'; document.documentElement.dataset.nav = 'auto'; }
+  } catch (e) { document.documentElement.dataset.accent = 'glace'; document.documentElement.dataset.nav = 'auto'; document.documentElement.dataset.splash = 'full'; }
 })();
 </script>
 <link rel="preload" href="fonts/inter-600.woff2" as="font" type="font/woff2" crossorigin>
@@ -31,6 +32,23 @@
 <title>Manschaft</title>
 </head>
 <body>
+<div id="splash" role="status" aria-label="Ouverture de Manschaft">
+  <div class="sp-bg" aria-hidden="true"><i class="sp-a1"></i><i class="sp-a2"></i><i class="sp-a3"></i></div>
+  <div class="sp-words" aria-hidden="true"><span style="--x:6%;--d:-0s;--t:9s;--s:28px">Wissen</span><span style="--x:78%;--d:-2.2s;--t:11s;--s:24px">Heimat</span><span style="--x:20%;--d:-4s;--t:10s;--s:22px">Fernweh</span><span style="--x:58%;--d:-1s;--t:12s;--s:34px">Geist</span><span style="--x:88%;--d:-5.5s;--t:9.5s;--s:26px">Mauer</span><span style="--x:40%;--d:-3s;--t:10.5s;--s:30px">Wende</span><span style="--x:8%;--d:-6.5s;--t:12s;--s:22px">Sprache</span><span style="--x:66%;--d:-7.5s;--t:11s;--s:24px">Gedicht</span><span style="--x:30%;--d:-8.5s;--t:12.5s;--s:20px">Zeitgeist</span><span style="--x:90%;--d:-9.5s;--t:10s;--s:22px">Dichter</span></div>
+  <div class="sp-mid">
+    <div class="sp-markwrap" aria-hidden="true"><i class="sp-halo"></i>
+      <svg class="sp-mark" viewBox="0 0 120 120" fill="none"><circle class="sp-ring" cx="60" cy="60" r="48" pathLength="1"/><path class="sp-star" d="M60 34l7.6 15.4 17 2.5-12.3 12 2.9 16.9L60 72.8l-15.2 8 2.9-16.9-12.3-12 17-2.5z"/></svg></div>
+    <h1 class="sp-title" aria-label="Manschaft"><span style="--i:0">M</span><span style="--i:1">a</span><span style="--i:2">n</span><span style="--i:3">s</span><span style="--i:4">c</span><span style="--i:5">h</span><span style="--i:6">a</span><span style="--i:7">f</span><span style="--i:8">t</span></h1>
+    <p class="sp-sub">Allemand · L1 LLCER · L.AS</p>
+    <p class="sp-hello" id="sp-hello"></p>
+    <p class="sp-word" id="sp-word"></p>
+  </div>
+  <div class="sp-foot">
+    <p class="sp-tip" id="sp-tip" aria-live="off"></p>
+    <div class="sp-bar" aria-hidden="true"><i></i></div>
+    <p class="sp-skip" aria-hidden="true">Touchez pour passer</p>
+  </div>
+</div>
 <div id="app">
   <aside id="side" aria-label="Navigation principale"></aside>
   <main id="view" tabindex="-1"></main>
