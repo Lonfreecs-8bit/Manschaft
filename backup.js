@@ -16,6 +16,18 @@ export function validateBackup(doc) {
   return { ok: errors.length === 0, errors };
 }
 
+// Réponse exploitable : identifiant de carte, note entre 0 et 1, horodatage. Les autres sont écartées à la restauration
+// (sinon l'XP devient « NaN » et les statistiques se faussent).
+export const validAttempt = a => !!a && typeof a.cid === 'string' && typeof a.sc === 'number' && a.sc >= 0 && a.sc <= 1 && Number.isFinite(a.ts);
+export const cleanAttempts = list => (Array.isArray(list) ? list.filter(validAttempt) : []);
+
+// Reconnaît une sauvegarde (même choisie par erreur dans « Importer la base »).
+export function looksLikeBackup(text) {
+  const t = String(text || '').trimStart();
+  if (!t.startsWith('{')) return false;
+  try { const d = JSON.parse(t); return !!d && d.kind === BACKUP_KIND; } catch (e) { return false; }
+}
+
 export const describeBackup = d =>
   `${d.states.length} carte${d.states.length > 1 ? 's' : ''} suivie${d.states.length > 1 ? 's' : ''}, ${d.attempts.length} réponse${d.attempts.length > 1 ? 's' : ''}` +
   (d.items && d.items.length ? `, base de ${d.items.length} éléments` : ', sans la base') + (d.exportedAt ? ` (exportée le ${d.exportedAt.slice(0, 10)})` : '');

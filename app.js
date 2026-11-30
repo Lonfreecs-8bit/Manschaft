@@ -5,7 +5,7 @@ import { parseJsonl, planMerge, describePlan, COURSES, SHORT, courseName } from 
 import { checkOne, checkMany, checkNoun, keywordsFound } from './check.js';
 import { allCards, kindOf, KINDS } from './cards.js';
 import { daily, pick, mastery, unitsOf, resolveSim, simScore, xpFor, levelFor, DEFAULT_EXAMS, isDue } from './plan.js';
-import { buildBackup, validateBackup, describeBackup } from './backup.js';
+import { buildBackup, validateBackup, describeBackup, cleanAttempts, looksLikeBackup } from './backup.js';
 import { ic, flame } from './icons.js';
 import * as FX from './fx.js';
 import * as M from './motion.js';
@@ -17,17 +17,19 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const nl = s => esc(s).replace(/\n/g, '<br>');
 const plural = (n, a, b) => (n > 1 ? b : a);
+const frNum = n => String(n).replace('.', ',');
 const APPLE = /Mac|iPhone|iPad|iPod/.test(navigator.platform || '') || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.userAgent || ''));
 const MOD = APPLE ? '⌘' : 'Ctrl';
 const COURSE_ORDER = ['EGAL05', 'EGAL04', 'EGAL01', 'EGAL02', 'EGAL06', 'TRANSV'];
 const UMLAUTS = ['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü', '„', '“'];
 const ACCENTS = ['glace', 'bleu', 'violet', 'rose', 'vert', 'ambre', 'graphite'];
+const ACCENT_SW = { glace: '#6FD3FF', bleu: '#6C9BFF', violet: '#B9A4FF', rose: '#FF9CC8', vert: '#5FD9A0', ambre: '#FFC15A', graphite: '#9AA0AA' };
 const DEF_PREFS = { theme: 'auto', accent: 'glace', nav: 'auto', sound: 'on' };
 const DEF_SETTINGS = { exams: { ...DEFAULT_EXAMS }, dailyN: 20, lastImport: null, packs: [] };
 
 const S = {
   items: new Map(), cards: [], cardById: new Map(), states: new Map(), attempts: [], settings: { ...DEF_SETTINGS },
-  prefs: { ...DEF_PREFS }, run: null, reports: [], lastBackup: null, xp: 0, mode: 'indexeddb', pendingImport: null, sim: null,
+  prefs: { ...DEF_PREFS }, run: null, reports: [], lastBackup: null, xp: 0, mode: 'indexeddb', pendingImport: null, pendingRestore: null, sim: null,
 };
 
 /* ---------------- préférences (par appareil) ---------------- */
@@ -43,8 +45,8 @@ function applyPrefs() {
 const setWide = () => { if (window.innerWidth >= 1000) document.documentElement.dataset.wide = ''; else delete document.documentElement.dataset.wide; };
 
 /* ---------------- chargement ---------------- */
-async function load() {
-  S.mode = await DB.open();
+async function load(reopen = true) {
+  if (reopen) S.mode = await DB.open(); // ne pas rouvrir après une restauration : en mode mémoire, cela viderait tout
   const [items, states, attempts] = await Promise.all([DB.getAll('items'), DB.getAll('state'), DB.getAll('attempts')]);
   S.items = new Map(items.map(i => [i.id, i]));
   S.states = new Map(states.map(s => [s.id, s]));
@@ -52,6 +54,7 @@ async function load() {
   S.settings = { ...DEF_SETTINGS, ...((await DB.kvGet('settings')) || {}) };
   S.settings.exams = { ...DEFAULT_EXAMS, ...(S.settings.exams || {}) };
   S.run = (await DB.kvGet('run')) || null;
+  S.sim = (await DB.kvGet('sim')) || null; // examen blanc en cours : survit à une suspension d'iOS
   S.reports = (await DB.kvGet('reports')) || [];
   S.lastBackup = (await DB.kvGet('lastBackup')) || null;
   rebuild();
@@ -63,6 +66,14 @@ function rebuild() {
 }
 const saveSettings = () => DB.kvSet('settings', S.settings);
 const saveRun = () => (S.run ? DB.kvSet('run', S.run) : DB.kvDel('run'));
+// Copie d'examen blanc : enregistrée 400 ms après la dernière frappe, ou tout de suite (now = true).
+let simTimer = 0;
+function saveSim(now = false) {
+  clearTimeout(simTimer);
+  const f = () => (S.sim ? DB.kvSet('sim', S.sim) : DB.kvDel('sim')).catch(() => {});
+  if (now) return f();
+  simTimer = setTimeout(f, 400);
+}
 const sims = () => [...S.items.values()].filter(i => i.t === 'exam_sim');
 const poems = () => [...S.items.values()].filter(i => i.t === 'poem');
 
@@ -70,8 +81,22 @@ const poems = () => [...S.items.values()].filter(i => i.t === 'poem');
 function toast(msg, ms = 2600) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), ms);
-  $('#sr').textContent = msg;
 }
+// Action destructive : le premier toucher arme le bouton, le second agit (aucune boîte de dialogue).
+// need() : si elle renvoie faux, l'action est faite tout de suite (rien à perdre).
+function armConfirm(btn, action, { armed = 'Appuyez encore pour confirmer', need = () => true } = {}) {
+  if (!btn) return;
+  const orig = btn.innerHTML; let h = 0;
+  const disarm = () => { clearTimeout(h); h = 0; btn.classList.remove('armed'); if (btn.isConnected) btn.innerHTML = orig; };
+  btn.addEventListener('click', async e => {
+    e.preventDefault();
+    if (!h && need()) { btn.classList.add('armed'); btn.textContent = armed; $('#sr').textContent = armed; h = setTimeout(disarm, 3000); return; }
+    disarm(); await action();
+  });
+}
+// Groupe de pastilles à choix unique. opts : [[valeur, libellé HTML]] ; attr : nom de l'attribut data-*.
+const chipGroup = (label, opts, cur, attr) => `<div class="chips" role="radiogroup" aria-label="${esc(label)}">${opts.map(([k, l]) =>
+  `<button class="chipb ${String(cur) === String(k) ? 'on' : ''}" role="radio" aria-checked="${String(cur) === String(k)}" data-${attr}="${esc(k)}">${l}</button>`).join('')}</div>`;
 const NAV = [
   ['home', 'Accueil', 'home'], ['train', 'S’entraîner', 'train'], ['sims', 'Examens', 'exam'],
   ['texts', 'Textes', 'book'], ['stats', 'Progrès', 'stats'], ['settings', 'Réglages', 'settings'],
@@ -79,9 +104,10 @@ const NAV = [
 function renderNav(route) {
   const lv = levelFor(S.xp);
   $('#side').innerHTML = `<div class="brand"><div class="glyph">${ic('star', { size: 18 })}</div><span>Manschaft</span></div>` +
-    NAV.map(([r, l, i], k) => `<a class="nv ${route === r ? 'on' : ''}" href="#${r}"><span class="chip">${ic(i, { size: 20 })}</span><span class="lbl">${l}</span>${k < 6 ? `<kbd>${MOD} ${k + 1}</kbd>` : ''}</a>`).join('') +
+    NAV.map(([r, l, i], k) => `<a class="nv ${route === r ? 'on' : ''}" href="#${r}"${route === r ? ' aria-current="page"' : ''}><span class="chip">${ic(i, { size: 20 })}</span><span class="lbl">${l}</span>${k < 6 ? `<kbd>${MOD} ${k + 1}</kbd>` : ''}</a>`).join('') +
     `<div class="side-sp"></div><div class="side-foot"><span>Niveau ${lv.n}</span><span class="num">${S.xp} XP</span></div>`;
-  $('#tabs').innerHTML = NAV.filter(n => n[0] !== 'stats').map(([r, l, i]) => `<a class="tab ${route === r ? 'on' : ''}" href="#${r}">${ic(i, { size: 24 })}<span>${l}</span></a>`).join('');
+  // « Progrès » en onglet dès 480 px ; plus étroit, il reste accessible depuis l'accueil (carte niveau / série).
+  $('#tabs').innerHTML = NAV.filter(n => n[0] !== 'stats' || window.innerWidth >= 480).map(([r, l, i]) => `<a class="tab ${route === r ? 'on' : ''}" href="#${r}"${route === r ? ' aria-current="page"' : ''}>${ic(i, { size: 24 })}<span>${l}</span></a>`).join('');
 }
 function route() {
   const h = location.hash.replace(/^#/, '') || 'home';
@@ -122,21 +148,23 @@ function viewHome(v) {
   const dueAll = S.cards.filter(c => isDue(S.states.get(c.cid), now)).length;
   const plan = daily(S.cards, S.states, { n: S.settings.dailyN, maxNew: Math.round(S.settings.dailyN * 0.75), exams: S.settings.exams, now });
   const ex = nextExam();
-  const backupOld = !S.lastBackup || now - S.lastBackup > 7 * DAY;
+  const backupOld = S.attempts.length > 0 && (!S.lastBackup || now - S.lastBackup > 7 * DAY);
+  const simOn = S.sim && S.sim.phase === 'compose' && S.items.get(S.sim.id);
   v.innerHTML = `<div class="page wide">
     <div class="row between wrap"><div><h1>Guten Tag !</h1><p class="sub">${!S.settings.examsSet ? 'Dates d’examen provisoires : <a href="#settings">réglez-les</a> pour caler les révisions' : ex ? `Examen ${esc(SHORT[ex[0]] || ex[0])} dans <b>${ex[2]} jour${plural(ex[2], '', 's')}</b>` : 'Réglez vos dates d’examen dans Réglages'}</p></div>
-    <div class="row hstreak">${flame(26)}<b class="num">${st}</b><span class="mut">jour${plural(st, '', 's')}</span></div></div>
+    <a class="row hstreak" href="#stats" aria-label="Série : ${st} jour${plural(st, '', 's')}. Voir les progrès">${flame(26)}<b class="num">${st}</b><span class="mut">jour${plural(st, '', 's')}</span></a></div>
     ${S.run && S.run.i < S.run.list.length ? `<div class="grp"><div class="ghead"><span>Séance en cours</span></div><div class="acts"><span class="grow">${esc(S.run.title)} · ${S.run.i}/${S.run.list.length}</span><a class="btn pri" href="#run">${ic('chev')} Reprendre</a><button class="btn" id="drop">Abandonner</button></div></div>` : ''}
+    ${simOn ? `<div class="grp"><div class="ghead"><span>Examen blanc en cours</span></div><div class="acts"><span class="grow">${esc(simOn.title)}</span><a class="btn pri" href="#sim/${encodeURIComponent(simOn.id)}">${ic('chev')} Reprendre</a></div></div>` : ''}
     <div class="grp hday"><div class="ghead"><span>Séance du jour</span><span class="num">${todayN} réponse${plural(todayN, '', 's')} aujourd’hui</span></div>
-      <div class="acts"><div class="grow"><b class="big num">${plan.length}</b> cartes <span class="mut">· ${dueAll} à revoir au total</span></div>
-      <button class="btn pri" id="go-daily" ${plan.length ? '' : 'disabled'}>${ic('bolt')} Commencer</button></div>
-      <div class="lvwrap"><div class="row between"><span class="mut">Niveau ${lv.n}</span><span class="mut num">${lv.into}/${lv.span} XP</span></div><div class="bar"><i style="--p:${lv.p.toFixed(3)}"></i></div></div></div>
+      <div class="acts">${plan.length ? `<div class="grow"><b class="big num">${plan.length}</b> carte${plural(plan.length, '', 's')} <span class="mut">· ${dueAll} à revoir au total</span></div>
+      <button class="btn pri" id="go-daily">${ic('bolt')} Commencer</button>` : `<div class="grow"><b>Tout est à jour.</b> <span class="mut">Revenez demain, ou entraînez-vous librement par cours ci-dessous.</span></div>`}</div>
+      <a class="lvwrap lvlink" href="#stats"><div class="row between"><span class="mut">Niveau ${lv.n}</span><span class="mut num">${lv.into}/${lv.span} XP · Progrès ${ic('chev', { size: 14 })}</span></div><div class="bar"><i style="--p:${lv.p.toFixed(3)}"></i></div></a></div>
     ${backupOld ? `<div class="alert">Pensez à exporter une sauvegarde (Réglages) : supprimer l’icône ou vider Safari efface tout. <a href="#settings">Sauvegarder</a></div>` : ''}
     <h2>Par cours</h2><div class="cgrid">${COURSE_ORDER.filter(c => m[c]).map(c => courseCard(c, m[c])).join('')}</div>
     ${sims().length ? `<h2>Examens blancs</h2><div class="cgrid">${sims().slice(0, 3).map(simCard).join('')}</div><p><a class="linkbtn" href="#sims">Tous les examens blancs ${ic('chev', { size: 16 })}</a></p>` : ''}
   </div>`;
   v.querySelector('#go-daily')?.addEventListener('click', () => startRun('Séance du jour', plan.map(c => c.cid), 'daily'));
-  v.querySelector('#drop')?.addEventListener('click', async () => { S.run = null; await saveRun(); render(); });
+  armConfirm(v.querySelector('#drop'), async () => { S.run = null; await saveRun(); render(); }, { armed: 'Appuyez encore pour abandonner' });
 }
 function courseCard(c, o) {
   const p = o.total ? o.solid / o.total : 0, seen = o.total ? o.seen / o.total : 0;
@@ -146,7 +174,7 @@ function courseCard(c, o) {
 }
 function simCard(s) {
   const best = S.settings.simBest && S.settings.simBest[s.id];
-  return `<a class="ccard spot" href="#sim/${encodeURIComponent(s.id)}">${ic('exam')}<div class="grow"><b>${esc(s.title)}</b><small>${s.duration_min} min · /${s.total}${best != null ? ` · meilleure note ${best}/${s.total}` : ''}</small></div>${ic('chev')}</a>`;
+  return `<a class="ccard spot" href="#sim/${encodeURIComponent(s.id)}">${ic('exam')}<div class="grow"><b>${esc(s.title)}</b><small>${s.duration_min} min · /${s.total}${best != null ? ` · meilleure note ${frNum(best)}/${s.total}` : ''}</small></div>${ic('chev')}</a>`;
 }
 
 /* ---------------- s'entraîner ---------------- */
@@ -158,22 +186,28 @@ function viewTrain(v, course) {
     v.innerHTML = `<div class="page wide"><h1>S’entraîner</h1><p class="sub">Choisissez un cours, puis une partie et un type d’exercice.</p><div class="cgrid" style="margin-top:22px">${COURSE_ORDER.filter(k => m[k]).map(k => courseCard(k, m[k])).join('')}</div></div>`;
     return;
   }
-  const f = S.trainF && S.trainF.course === c ? S.trainF : (S.trainF = { course: c, unit: '', kind: '', n: 20, onlyDue: false });
+  // Derniers choix mémorisés par cours (survivent au rechargement) ; une partie ou un type disparu de la base est oublié.
+  const tf = (S.settings.trainF ||= {});
+  const f = (tf[c] ||= { unit: '', kind: '', n: 20, onlyDue: false });
   const units = unitsOf(S.cards, c);
   const pool = S.cards.filter(x => x.course === c);
   const kinds = Object.keys(KINDS).filter(k => pool.some(x => kindOf(x) === k));
+  if (f.unit && !units.includes(f.unit)) f.unit = '';
+  if (f.kind && !kinds.includes(f.kind)) f.kind = '';
   const sel = pick(S.cards, S.states, { course: c, unit: f.unit || null, kind: f.kind || null, kindOf, n: f.n, onlyDue: f.onlyDue });
   v.innerHTML = `<div class="page"><a class="linkbtn back" href="#train">${ic('back', { size: 18 })} Cours</a><h1>${esc(courseName(c))}</h1>
-    <div class="grp"><div class="setrow"><div class="lb">Partie</div><div class="chips">${['', ...units].map(u => `<button class="chipb ${f.unit === u ? 'on' : ''}" data-u="${esc(u)}">${u ? esc(u) : 'Tout'}</button>`).join('')}</div></div>
-    <div class="setrow"><div class="lb">Type</div><div class="chips">${['', ...kinds].map(k => `<button class="chipb ${f.kind === k ? 'on' : ''}" data-k="${k}">${k ? esc(KINDS[k]) : 'Tout'}</button>`).join('')}</div></div>
-    <div class="setrow"><div class="lb">Nombre de cartes</div><div class="chips">${[10, 20, 40].map(n => `<button class="chipb ${f.n === n ? 'on' : ''}" data-n="${n}">${n}</button>`).join('')}<button class="chipb ${f.onlyDue ? 'on' : ''}" data-due="1">À revoir seulement</button></div></div>
-    <div class="acts"><span class="grow mut">${sel.length} carte${plural(sel.length, '', 's')} sélectionnée${plural(sel.length, '', 's')}</span><button class="btn pri" id="go" ${sel.length ? '' : 'disabled'}>${ic('bolt')} Commencer</button></div></div>
+    <div class="grp"><div class="setrow"><div class="lb">Partie</div>${chipGroup('Partie', ['', ...units].map(u => [u, u ? esc(u) : 'Tout']), f.unit, 'u')}</div>
+    <div class="setrow"><div class="lb">Type</div>${chipGroup('Type', ['', ...kinds].map(k => [k, k ? esc(KINDS[k]) : 'Tout']), f.kind, 'k')}</div>
+    <div class="setrow"><div class="lb">Nombre de cartes</div><div class="row wrap">${chipGroup('Nombre de cartes', [10, 20, 40].map(n => [n, String(n)]), f.n, 'n')}<button class="chipb ${f.onlyDue ? 'on' : ''}" data-due="1" aria-pressed="${f.onlyDue}">À revoir seulement</button></div></div>
+    <div class="acts">${sel.length ? `<span class="grow mut">${sel.length} carte${plural(sel.length, '', 's')} sélectionnée${plural(sel.length, '', 's')}</span><button class="btn pri" id="go">${ic('bolt')} Commencer</button>`
+      : `<span class="grow empty-note"><b>Aucune carte avec ces choix.</b> ${f.onlyDue ? 'Rien n’est à revoir ici : retirez « À revoir seulement ».' : 'Choisissez « Tout » pour la partie ou le type.'}</span>`}</div></div>
     ${c === 'EGAL04' ? `<p style="margin-top:16px"><a class="linkbtn" href="#texts">Fiches des poèmes ${ic('chev', { size: 16 })}</a></p>` : ''}</div>`;
-  v.querySelectorAll('[data-u]').forEach(b => b.addEventListener('click', () => { f.unit = b.dataset.u; render(); }));
-  v.querySelectorAll('[data-k]').forEach(b => b.addEventListener('click', () => { f.kind = b.dataset.k; render(); }));
-  v.querySelectorAll('[data-n]').forEach(b => b.addEventListener('click', () => { f.n = +b.dataset.n; render(); }));
-  v.querySelector('[data-due]').addEventListener('click', () => { f.onlyDue = !f.onlyDue; render(); });
-  v.querySelector('#go').addEventListener('click', () => startRun(`${SHORT[c]}${f.unit ? ' · ' + f.unit : ''}`, sel.map(x => x.cid), 'free'));
+  const set = fn => () => { fn(); saveSettings(); render(); };
+  v.querySelectorAll('[data-u]').forEach(b => b.addEventListener('click', set(() => { f.unit = b.dataset.u; })));
+  v.querySelectorAll('[data-k]').forEach(b => b.addEventListener('click', set(() => { f.kind = b.dataset.k; })));
+  v.querySelectorAll('[data-n]').forEach(b => b.addEventListener('click', set(() => { f.n = +b.dataset.n; })));
+  v.querySelector('[data-due]').addEventListener('click', set(() => { f.onlyDue = !f.onlyDue; }));
+  v.querySelector('#go')?.addEventListener('click', () => startRun(`${SHORT[c]}${f.unit ? ' · ' + f.unit : ''}`, sel.map(x => x.cid), 'free'));
 }
 
 /* ---------------- séance ---------------- */
@@ -208,7 +242,7 @@ function viewRun(v) {
     <div id="zone"></div></div>
     <div class="row between foot"><button class="linkbtn" id="report">${ic('errors', { size: 16 })} Signaler une erreur</button><span class="mut">${item && item.src && item.src.file ? esc(String(item.src.file).slice(0, 60)) : ''}</span></div></div>`;
   v.querySelector('#quit').addEventListener('click', () => go('home'));
-  v.querySelector('#report').addEventListener('click', () => reportItem(card.iid));
+  v.querySelector('#report').addEventListener('click', () => reportPanel(v.querySelector('.qpage'), card.iid));
   const z = v.querySelector('#zone');
   keyHandler = null; // le raccourci de la carte précédente ne doit jamais agir sur celle-ci
   ({ choice: zoneChoice, type: zoneType, flash: zoneFlash, write: zoneWrite }[card.mode] || zoneFlash)(z, card);
@@ -221,12 +255,15 @@ function feedback(z, verdict, html, card, { canOverride = false, onNext }) {
   fb.innerHTML = `<div class="row between"><b>${label}</b>${canOverride && verdict !== 'juste' ? `<button class="linkbtn" id="ovr">J’avais juste</button>` : ''}</div>${html}
     <div class="acts0"><button class="btn pri" id="nx">Suivant ${ic('chev', { size: 18 })}</button></div>`;
   z.appendChild(fb);
+  showIn(fb);
   if (verdict === 'juste') { FX.chime('perfect'); } else if (verdict === 'faux') FX.buzz(30);
   const nx = fb.querySelector('#nx'); nx.focus({ preventScroll: true });
   let sc = verdict === 'juste' ? 1 : verdict === 'presque' ? 0.5 : 0;
   fb.querySelector('#ovr')?.addEventListener('click', e => { sc = 1; verdict = 'juste'; fb.className = 'fb ok'; fb.querySelector('b').textContent = 'Juste (corrigé par vous)'; e.target.remove(); nx.focus(); });
   nx.addEventListener('click', async () => { nx.disabled = true; await (onNext ? onNext(sc, verdict) : record(card, sc, verdict)); render(); });
 }
+// Fait apparaître un retour qui serait sous le bord de l'écran (sans saut si déjà visible).
+const showIn = el => requestAnimationFrame(() => el.scrollIntoView && el.scrollIntoView({ block: 'nearest', behavior: M.reduced() ? 'auto' : 'smooth' }));
 function kbBar(target) {
   const bar = document.createElement('div');
   bar.className = 'kbbar'; bar.setAttribute('aria-label', 'Lettres allemandes');
@@ -276,13 +313,16 @@ function zoneFlash(z, card) {
   };
   z.querySelector('#rev').addEventListener('click', reveal);
   z.querySelector('#rev').focus({ preventScroll: true });
-  keyHandler = e => { if (e.key === ' ' && z.querySelector('#rev')) { e.preventDefault(); reveal(); } };
+  keyHandler = e => { if (e.target.matches && e.target.matches('input,textarea')) return; if (e.key === ' ' && z.querySelector('#rev')) { e.preventDefault(); reveal(); } };
 }
 const gradeButtons = (sel = null) => `<div class="grades" role="group" aria-label="Auto-évaluation"><button class="btn ko ${sel === 0 ? 'sug' : ''}" data-g="0"><kbd>1</kbd>À revoir</button><button class="btn wa ${sel === 0.5 ? 'sug' : ''}" data-g="0.5"><kbd>2</kbd>Presque</button><button class="btn ok ${sel === 1 ? 'sug' : ''}" data-g="1"><kbd>3</kbd>Je savais</button></div>`;
 function bindGrades(z, card, onGrade) {
   const done = async g => { z.querySelectorAll('[data-g]').forEach(b => (b.disabled = true)); if (g === 1) FX.chime('perfect'); if (onGrade) await onGrade(g); else await record(card, g, g === 1 ? 'juste' : g ? 'presque' : 'faux'); render(); };
   z.querySelectorAll('[data-g]').forEach(b => b.addEventListener('click', () => done(+b.dataset.g)));
-  keyHandler = e => { if (e.target.matches('textarea,input')) return; const m = { 1: 0, 2: 0.5, 3: 1 }[e.key]; if (m !== undefined && z.querySelector('[data-g]:not([disabled])')) done(m); };
+  // Le focus passe sur la note suggérée (ou « Je savais ») : Entrée valide, 1/2/3 restent disponibles.
+  const first = z.querySelector('[data-g].sug') || z.querySelector('[data-g="1"]');
+  if (first) { first.focus({ preventScroll: true }); showIn(z.querySelector('.grades')); }
+  keyHandler = e => { if (e.target.matches('textarea,input') && !e.target.readOnly) return; const m = { 1: 0, 2: 0.5, 3: 1 }[e.key]; if (m !== undefined && z.querySelector('[data-g]:not([disabled])')) done(m); };
 }
 function zoneWrite(z, card) {
   z.innerHTML = `<textarea class="wta" rows="4" lang="${card.kb ? 'de' : 'fr'}" placeholder="Rédigez votre réponse${card.kb ? ' en allemand' : ''}…" autocapitalize="sentences" spellcheck="false"></textarea>
@@ -291,6 +331,7 @@ function zoneWrite(z, card) {
   if (card.kb) z.prepend(kbBar(ta));
   setTimeout(() => ta.focus({ preventScroll: true }), 50);
   const compare = () => {
+    if (ta.readOnly) return; // déjà comparé (⌘/Ctrl + Entrée répété)
     ta.readOnly = true; z.querySelector('#cmp').parentElement.remove();
     const found = keywordsFound(ta.value, card.kws);
     const ratio = card.kws.length ? found.filter(Boolean).length / card.kws.length : null;
@@ -322,13 +363,30 @@ function viewRunEnd(v) {
 }
 
 /* ---------------- signalements ---------------- */
-async function reportItem(iid) {
-  const it = S.items.get(iid);
-  const msg = prompt('Qu’est-ce qui est faux ? (la correction sera exportable depuis Réglages)', '');
-  if (msg === null || !msg.trim()) return;
-  S.reports.push({ id: iid, msg: msg.trim(), ts: Date.now(), q: it && (it.q || it.text || it.term || it.de || it.fr || '') });
-  await DB.kvSet('reports', S.reports);
-  toast('Signalement enregistré. Exportez-les depuis Réglages.');
+// Petit panneau sous la carte (pas de boîte de dialogue) : décrire l'erreur, Envoyer. Échap ferme.
+function reportPanel(host, iid) {
+  if (!host) return;
+  const open = host.querySelector('.rpanel');
+  if (open) { open.querySelector('textarea').focus(); return; }
+  const p = document.createElement('div');
+  p.className = 'rpanel';
+  p.innerHTML = `<label class="lb" for="rp-msg">Qu’est-ce qui est faux ?</label><textarea id="rp-msg" rows="3" placeholder="Ex. : le pluriel attendu est « die Häuser »"></textarea>
+    <p class="mut">Le signalement reste sur l’appareil ; exportez-les depuis Réglages pour une base corrigée.</p>
+    <div class="row wrap"><button class="btn pri" id="rp-ok" disabled>Enregistrer le signalement</button><button class="btn" id="rp-no">Annuler</button></div>`;
+  host.appendChild(p);
+  const ta = p.querySelector('textarea'), ok = p.querySelector('#rp-ok');
+  const close = () => p.remove();
+  ta.addEventListener('input', () => { ok.disabled = !ta.value.trim(); });
+  ta.addEventListener('keydown', e => { if (e.key === 'Escape') { e.preventDefault(); close(); } });
+  p.querySelector('#rp-no').addEventListener('click', close);
+  ok.addEventListener('click', async () => {
+    const msg = ta.value.trim(); if (!msg) return;
+    const it = S.items.get(iid);
+    S.reports.push({ id: iid, msg, ts: Date.now(), q: it && (it.q || it.text || it.term || it.de || it.fr || '') });
+    await DB.kvSet('reports', S.reports); close();
+    toast('Signalement enregistré. Exportez-les depuis Réglages.');
+  });
+  ta.focus({ preventScroll: true }); showIn(p);
 }
 
 /* ---------------- examens blancs ---------------- */
@@ -342,12 +400,12 @@ function viewSim(v, id) {
   const sim = S.items.get(id);
   if (!sim) return go('sims');
   const byId = S.items;
-  if (!S.sim || S.sim.id !== id) S.sim = { id, phase: 'compose', ends: Date.now() + sim.duration_min * 60000, answers: {}, grades: {} };
+  if (!S.sim || S.sim.id !== id) { S.sim = { id, phase: 'compose', ends: Date.now() + sim.duration_min * 60000, answers: {}, grades: {} }; saveSim(true); }
   const X = S.sim, parts = resolveSim(sim, byId);
   const graded = X.phase === 'correct';
   const qhtml = (p, pi, it, ii) => {
     const k = `${pi}:${ii}`, ans = X.answers[k] ?? '';
-    const pts = p.kind === 'poem' ? p.pts.reduce((a, b) => a + b, 0) : (p.pts ? p.pts[ii] : 1);
+    const pts = p.kind === 'poem' ? (p.pts || []).reduce((a, b) => a + b, 0) : (p.pts ? p.pts[ii] : 1);
     let prompt = '', model = '', auto = null, ro = graded ? 'readonly' : '';
     if (it.t === 'qa') { prompt = it.q; model = it.a; }
     else if (it.t === 'translation') { prompt = `${it.dir === 'fr-de' ? 'Übersetzen Sie ins Deutsche' : 'Traduisez en français'} : ${it.text}`; model = it.model + (it.alt && it.alt.length ? `\n(ou : ${it.alt.join(' / ')})` : ''); }
@@ -360,38 +418,48 @@ function viewSim(v, id) {
       ? `<div class="multi">${it.a.map((a, j) => `<input type="text" lang="de" data-k="${k}" data-j="${j}" value="${esc(String(ans).split('|')[j] || '')}" ${ro} placeholder="${j + 1}">`).join('')}</div>`
       : it.t === 'cloze' || it.t === 'vocab' ? `<input type="text" lang="de" data-k="${k}" value="${esc(ans)}" ${ro}>`
       : `<textarea data-k="${k}" rows="${it.t === 'poem' ? 14 : 3}" ${ro}>${esc(ans)}</textarea>`;
-    return `<div class="sq" id="q${pi}-${ii}"><div class="row between"><b>${ii + 1}.</b><span class="mut num">${pts} pt${plural(pts, '', 's')}</span></div>
-      <div class="qtext small">${nl(prompt)}</div>${it.t === 'poem' ? `<details class="poem"><summary>Texte du poème</summary><pre>${esc(it.text)}</pre></details><ol class="tasks">${(p.tasks || []).map((t, j) => `<li>${esc(t)} <span class="mut">(${p.pts[j]} pts)</span></li>`).join('')}</ol>` : ''}
+    return `<div class="sq" id="q${pi}-${ii}"><div class="row between"><b>${ii + 1}.</b><span class="mut num">${frNum(pts)} pt${plural(pts, '', 's')}</span></div>
+      <div class="qtext small">${nl(prompt)}</div>${it.t === 'poem' ? `<details class="poem"><summary>Texte du poème</summary><pre>${esc(it.text)}</pre></details><ol class="tasks">${(p.tasks || []).map((t, j) => `<li>${esc(t)}${p.pts && p.pts[j] != null ? ` <span class="mut">(${frNum(p.pts[j])} pt${plural(p.pts[j], '', 's')})</span>` : ''}</li>`).join('')}</ol>` : ''}
       ${field}
       ${graded ? `<div class="model"><div class="mut">Corrigé</div><div>${nl(model)}</div>${it.kw && it.kw.length ? `<div class="mut">Mots-clés : ${esc(it.kw.join(', '))}</div>` : ''}${it.review === 'a_verifier' ? '<div class="pill wa" style="margin-top:6px">corrigé à vérifier</div>' : ''}</div>
-        <div class="grades sm" data-for="${k}">${[[0, 'Faux'], [0.5, 'À moitié'], [1, 'Juste']].map(([g, l]) => `<button class="btn ${g === 1 ? 'ok' : g ? 'wa' : 'ko'} ${X.grades[k] === g ? 'sel' : ''}" data-g="${g}">${l}</button>`).join('')}</div>
+        <div class="grades sm" data-for="${k}">${[[0, 'Faux'], [0.5, 'À moitié'], [1, 'Juste']].map(([g, l]) => `<button class="btn ${g === 1 ? 'ok' : g ? 'wa' : 'ko'} ${X.grades[k] === g ? 'sel' : ''}" data-g="${g}" aria-pressed="${X.grades[k] === g}">${l}</button>`).join('')}</div>
         ${it.t === 'poem' ? `<button class="linkbtn" data-ai="${k}">Copier pour une correction par IA</button>` : ''}` : ''}</div>`;
   };
   const sc = simScore(parts, X.grades);
   v.innerHTML = `<div class="page simpage"><div class="crumb"><div class="grow"><b>${esc(sim.title)}</b></div>${graded ? '' : `<span class="timer num" id="timer"></span>`}<button class="quit" id="quit">${ic('x', { size: 18 })} Quitter</button></div>
     <p class="mut">${esc(sim.desc || '')}</p>
-    ${parts.map((p, pi) => `<div class="grp"><div class="ghead"><span>${esc(p.label || '')}</span>${p.missing ? `<span class="wa">${p.missing} question(s) absente(s) de la base</span>` : ''}</div><div class="pad">${p.items.map((it, ii) => qhtml(p, pi, it, ii)).join('')}</div></div>`).join('')}
-    <div class="dock2">${graded ? `<div class="grow"><span class="mut">Note</span> <b class="num big">${sc.got}</b><span class="mut">/${sc.max}</span></div><button class="btn" id="again">Recommencer</button><button class="btn pri" id="save">Enregistrer la note</button>`
+    ${parts.map((p, pi) => `<div class="grp"><div class="ghead"><span>${esc(p.label || '')}</span>${p.missing ? `<span class="wa">${p.missing} question${plural(p.missing, '', 's')} absente${plural(p.missing, '', 's')} de la base</span>` : ''}</div><div class="pad">${p.items.map((it, ii) => qhtml(p, pi, it, ii)).join('')}</div></div>`).join('')}
+    <div class="dock2">${graded ? `<div class="grow"><span class="mut">Note</span> <b class="num big" id="simnote">${frNum(sc.got)}</b><span class="mut">/${sc.max}</span></div><button class="btn" id="again">Recommencer</button><button class="btn pri" id="save">Enregistrer la note</button>`
       : `<div class="grow mut">Rendez la copie quand vous avez fini ; vous corrigerez ensuite avec le barème.</div><button class="btn pri" id="hand">Rendre la copie</button>`}</div></div>`;
   v.querySelectorAll('[data-k]').forEach(el => el.addEventListener('input', () => {
     const k = el.dataset.k;
     if (el.dataset.j !== undefined) { const all = [...v.querySelectorAll(`[data-k="${k}"]`)].map(x => x.value); X.answers[k] = all.join('|'); }
     else X.answers[k] = el.value;
+    saveSim();
   }));
   if (!graded) v.prepend(kbBar(() => v.querySelector('textarea,input')));
-  v.querySelector('#quit').addEventListener('click', () => { if (graded || confirm('Quitter l’examen blanc ? Les réponses seront perdues.')) { S.sim = null; go('sims'); } });
-  v.querySelector('#hand')?.addEventListener('click', () => { X.phase = 'correct'; render(); window.scrollTo(0, 0); });
-  v.querySelector('#again')?.addEventListener('click', () => { S.sim = null; render(); });
+  const hasAnswers = () => !graded && Object.values(X.answers).some(a => String(a).replace(/\|/g, '').trim());
+  armConfirm(v.querySelector('#quit'), async () => { S.sim = null; await saveSim(true); go('sims'); }, { armed: 'Appuyez encore : réponses perdues', need: hasAnswers });
+  v.querySelector('#hand')?.addEventListener('click', () => { X.phase = 'correct'; saveSim(true); render(); window.scrollTo(0, 0); });
+  v.querySelector('#again')?.addEventListener('click', () => { S.sim = null; saveSim(true); render(); });
   v.querySelector('#save')?.addEventListener('click', async () => {
+    const sc = simScore(parts, X.grades);
     S.settings.simBest = S.settings.simBest || {}; const prev = S.settings.simBest[id];
     if (prev == null || sc.got > prev) S.settings.simBest[id] = sc.got;
     (S.settings.simHist ||= []).push({ id, got: sc.got, max: sc.max, ts: Date.now() });
-    await saveSettings(); toast(`Note enregistrée : ${sc.got}/${sc.max}`); S.sim = null; go('sims');
+    await saveSettings(); toast(`Note enregistrée : ${frNum(sc.got)}/${sc.max}`); S.sim = null; await saveSim(true); go('sims');
   });
-  v.querySelectorAll('.grades.sm').forEach(g => g.addEventListener('click', e => { const b = e.target.closest('[data-g]'); if (!b) return; X.grades[g.dataset.for] = +b.dataset.g; render(); }));
+  // Note mise à jour sur place : pas de nouveau rendu (le focus et la position restent).
+  v.querySelectorAll('.grades.sm').forEach(g => g.addEventListener('click', e => {
+    const b = e.target.closest('[data-g]'); if (!b) return;
+    X.grades[g.dataset.for] = +b.dataset.g;
+    g.querySelectorAll('[data-g]').forEach(x => { x.classList.toggle('sel', x === b); x.setAttribute('aria-pressed', String(x === b)); });
+    const note = v.querySelector('#simnote'); if (note) note.textContent = frNum(simScore(parts, X.grades).got);
+    saveSim();
+  }));
   v.querySelectorAll('[data-ai]').forEach(b => b.addEventListener('click', async () => {
     const [pi, ii] = b.dataset.ai.split(':').map(Number); const it = parts[pi].items[ii];
-    const txt = `Corrige mon analyse (en allemand) du poème « ${it.title} » de ${it.author} (${it.year}) pour un devoir de L1 LLCER Allemand. Note sur 20 avec ce barème : ${parts[pi].tasks.map((t, j) => `${t} (${parts[pi].pts[j]} pts)`).join(' ; ')}. Signale les fautes d’allemand.\n\nMon texte :\n${X.answers[b.dataset.ai] || ''}`;
+    const txt = `Corrige mon analyse (en allemand) du poème « ${it.title} » de ${it.author} (${it.year}) pour un devoir de L1 LLCER Allemand. Note sur 20 avec ce barème : ${(parts[pi].tasks || []).map((t, j) => `${t} (${(parts[pi].pts || [])[j] ?? '?'} pts)`).join(' ; ')}. Signale les fautes d’allemand.\n\nMon texte :\n${X.answers[b.dataset.ai] || ''}`;
     try { await navigator.clipboard.writeText(txt); toast('Copié : collez-le dans Claude ou Gemini.'); } catch (e) { prompt('Copiez ce texte :', txt); }
   }));
   if (!graded) {
@@ -434,7 +502,7 @@ function viewStats(v) {
     <div class="grp"><div class="kpis"><div><label>Réponses</label><b class="num">${S.attempts.length}</b></div><div><label>Réussite 7 j</label><b class="num">${Math.round(wr * 100)}<small> %</small></b></div><div><label>Série</label><b class="num">${streak(activeDays(S.attempts), now)}<small> j</small></b></div><div><label>Niveau</label><b class="num">${levelFor(S.xp).n}<small> · ${S.xp} XP</small></b></div></div></div>
     <h2>14 derniers jours</h2><div class="grp"><div class="chart">${days.map(([t, a]) => `<div class="cb" title="${new Date(t).toLocaleDateString('fr-FR')} : ${a.length}"><i style="--h:${(a.length / max).toFixed(3)}"></i><span>${new Date(t).getDate()}</span></div>`).join('')}</div></div>
     <h2>Maîtrise par cours</h2><div class="grp">${COURSE_ORDER.filter(c => m[c]).map(c => { const o = m[c]; return `<div class="mrow"><b>${esc(SHORT[c])}</b><div class="bar two"><i style="--p:${(o.seen / o.total).toFixed(3)}"></i><i class="solid" style="--p:${(o.solid / o.total).toFixed(3)}"></i></div><span class="mut num">${o.solid}/${o.total} acquises</span></div>`; }).join('')}<p class="note2 mut">Clair : cartes vues · foncé : acquises (intervalle ≥ 8 jours).</p></div>
-    ${hist.length ? `<h2>Examens blancs</h2><div class="grp">${hist.map(h => { const s = S.items.get(h.id); return `<div class="mrow"><b>${esc(s ? s.title : h.id)}</b><span class="grow"></span><span class="num">${h.got}/${h.max}</span><span class="mut">${new Date(h.ts).toLocaleDateString('fr-FR')}</span></div>`; }).join('')}</div>` : ''}
+    ${hist.length ? `<h2>Examens blancs</h2><div class="grp">${hist.map(h => { const s = S.items.get(h.id); return `<div class="mrow"><b>${esc(s ? s.title : h.id)}</b><span class="grow"></span><span class="num">${frNum(h.got)}/${h.max}</span><span class="mut">${new Date(h.ts).toLocaleDateString('fr-FR')}</span></div>`; }).join('')}</div>` : ''}
     ${fails.length ? `<h2>Erreurs fréquentes</h2>${fails.map(s => { const c = S.cardById.get(s.id); return c ? `<div class="item">${esc(c.prompt.slice(0, 140))}<small>${s.fails} erreur${plural(s.fails, '', 's')} · ${esc(SHORT[c.course])}</small></div>` : ''; }).join('')}<button class="btn" id="redo">${ic('errors')} Revoir ces cartes</button>` : ''}</div>`;
   v.querySelector('#redo')?.addEventListener('click', () => startRun('Erreurs fréquentes', fails.map(s => s.id).filter(id => S.cardById.has(id)), 'free'));
 }
@@ -444,20 +512,37 @@ function download(name, text, type = 'application/json') {
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name;
   document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
 }
+// Enregistre un fichier. Sur appareil tactile (iPad), la feuille de partage (« Enregistrer dans Fichiers ») est plus fiable
+// que le téléchargement dans une app installée. Renvoie faux si l'utilisateur a annulé.
+async function saveFile(name, text, type = 'application/json') {
+  const touch = typeof matchMedia === 'function' && matchMedia('(hover: none)').matches;
+  if (touch && navigator.canShare && typeof File === 'function') {
+    const file = new File([text], name, { type });
+    if (navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: name }); return true; }
+      catch (e) { if (e && e.name === 'AbortError') return false; /* autre échec : téléchargement classique */ }
+    }
+  }
+  download(name, text, type); return true;
+}
+const scrollToId = id => setTimeout(() => document.getElementById(id)?.scrollIntoView({ block: 'center' }), 60);
 async function importFiles(files) {
   if (!files || !files.length) return;
-  const all = [], errors = [], packs = [];
+  const all = [], errors = [], packs = [], names = [];
   for (const f of files) {
     const text = await f.text();
+    // Une sauvegarde choisie ici par erreur : on propose sa restauration au lieu de « lignes ignorées ».
+    if (looksLikeBackup(text)) { if (previewRestore(f.name, text)) { go('settings'); scrollToId('rst-preview'); } continue; }
+    names.push(f.name);
     const r = parseJsonl(text);
     r.errors.forEach(e => errors.push(`${f.name}, ligne ${e.line} : ${e.msg}`));
     if (r.meta) packs.push(r.meta.pack);
     all.push(...r.records);
   }
+  if (!names.length) return;
   const plan = planMerge(S.items, all);
-  S.pendingImport = { plan, errors, packs, names: [...files].map(f => f.name) };
-  go('settings');
-  setTimeout(() => document.getElementById('imp-preview')?.scrollIntoView({ block: 'center' }), 60);
+  S.pendingImport = { plan, errors, packs, names };
+  go('settings'); scrollToId('imp-preview');
 }
 async function confirmImport() {
   const P = S.pendingImport; if (!P) return;
@@ -473,47 +558,64 @@ async function confirmImport() {
 }
 async function exportBackup(includeBase) {
   const doc = buildBackup({ states: [...S.states.values()], attempts: S.attempts, settings: S.settings, reports: S.reports, items: [...S.items.values()], includeBase });
-  download(`manschaft-sauvegarde-${new Date().toISOString().slice(0, 10)}${includeBase ? '' : '-progression'}.json`, JSON.stringify(doc));
+  const ok = await saveFile(`manschaft-sauvegarde-${new Date().toISOString().slice(0, 10)}${includeBase ? '' : '-progression'}.json`, JSON.stringify(doc));
+  if (!ok) return; // partage annulé : la sauvegarde n'est pas faite
   S.lastBackup = Date.now(); await DB.kvSet('lastBackup', S.lastBackup); toast('Sauvegarde exportée.');
+  if (route().r === 'settings') render();
+}
+// Lit et vérifie une sauvegarde, puis l'affiche en aperçu dans Réglages (rien n'est encore remplacé).
+function previewRestore(name, text) {
+  let doc; try { doc = JSON.parse(text); } catch (e) { toast('Fichier illisible : choisissez un fichier « manschaft-sauvegarde-….json ».'); return false; }
+  const v = validateBackup(doc); if (!v.ok) { toast(`Impossible de restaurer : ${v.errors[0]}.`, 4000); return false; }
+  const bad = doc.attempts.length - cleanAttempts(doc.attempts).length;
+  S.pendingRestore = { doc, name, bad };
+  return true;
 }
 async function importBackup(file) {
   if (!file) return;
-  let doc; try { doc = JSON.parse(await file.text()); } catch (e) { return toast('Fichier illisible.'); }
-  const v = validateBackup(doc); if (!v.ok) return toast(v.errors[0]);
-  if (!confirm(`Restaurer cette sauvegarde ?\n${describeBackup(doc)}\nLa progression actuelle sera remplacée.`)) return;
-  const ops = [{ store: 'state', clear: true }, { store: 'attempts', clear: true }, ...doc.states.map(s => ({ store: 'state', put: s })), ...doc.attempts.map(a => ({ store: 'attempts', put: a }))];
+  if (previewRestore(file.name, await file.text())) { render(); scrollToId('rst-preview'); }
+}
+async function doRestore() {
+  const R0 = S.pendingRestore; if (!R0) return;
+  const doc = R0.doc;
+  const ops = [{ store: 'state', clear: true }, { store: 'attempts', clear: true }, ...doc.states.map(s => ({ store: 'state', put: s })), ...cleanAttempts(doc.attempts).map(a => ({ store: 'attempts', put: a }))];
   if (doc.items && doc.items.length) { ops.push({ store: 'items', clear: true }, ...doc.items.map(i => ({ store: 'items', put: i }))); }
   ops.push({ store: 'kv', put: { ...DEF_SETTINGS, ...(doc.settings || {}) }, key: 'settings' }, { store: 'kv', put: doc.reports || [], key: 'reports' });
-  await DB.transact(ops); await load(); toast('Sauvegarde restaurée.'); render();
+  await DB.transact(ops); S.pendingRestore = null; await load(false); toast('Sauvegarde restaurée.'); render();
 }
 function viewSettings(v) {
   const P = S.pendingImport;
-  const nItems = S.items.size;
+  const nItems = S.items.size, R0 = S.pendingRestore;
   v.innerHTML = `<div class="page"><h1>Réglages</h1>
   <h2>Base de révision</h2><div class="grp">
     <div class="setrow"><div class="lb">Importer ou mettre à jour la base</div><p class="desc">${nItems ? `${nItems} éléments${S.settings.lastImport ? `, mise à jour le ${new Date(S.settings.lastImport).toLocaleDateString('fr-FR')}` : ''}. ` : 'Aucune base. '}Un nouveau paquet complète la base sans effacer votre progression. Plusieurs fichiers possibles.</p>
       <label class="btn pri">${ic('upload')} Choisir des fichiers<input type="file" multiple hidden id="imp"></label></div>
     ${P ? `<div class="setrow" id="imp-preview"><div class="lb">Aperçu de l’import</div><p class="desc">${esc(P.names.join(', '))}</p><p><b>${esc(describePlan(P.plan))}</b></p>
       ${P.errors.length ? `<div class="alert"><b>${P.errors.length} ligne${plural(P.errors.length, '', 's')} ignorée${plural(P.errors.length, '', 's')} :</b><br>${P.errors.slice(0, 8).map(esc).join('<br>')}${P.errors.length > 8 ? '<br>…' : ''}</div>` : ''}
-      <div class="row wrap"><button class="btn pri" id="imp-ok" ${P.plan.add.length + P.plan.update.length + P.plan.del.length ? '' : 'disabled'}>${ic('check')} Importer</button><button class="btn" id="imp-no">Annuler</button></div></div>` : ''}
+      ${P.plan.add.length + P.plan.update.length + P.plan.del.length ? `<div class="row wrap"><button class="btn pri" id="imp-ok">${ic('check')} Importer</button><button class="btn" id="imp-no">Annuler</button></div>`
+        : `<p class="desc">Rien de nouveau : votre base est déjà à jour avec ce fichier.</p><div class="row wrap"><button class="btn" id="imp-no">Fermer</button></div>`}</div>` : ''}
   </div>
   <h2>Sauvegarde</h2><div class="grp">
     <div class="setrow"><div class="lb">Exporter</div><p class="desc">${S.lastBackup ? `Dernière sauvegarde le ${new Date(S.lastBackup).toLocaleDateString('fr-FR')}. ` : 'Jamais sauvegardé. '}L’iPad et le PC ne partagent rien sans export / import.</p>
       <div class="row wrap"><button class="btn" id="exp-all">${ic('download')} Tout (progression + base)</button><button class="btn" id="exp-prog">${ic('download')} Progression seule</button></div></div>
-    <div class="setrow"><div class="lb">Restaurer une sauvegarde</div><label class="btn">${ic('upload')} Choisir la sauvegarde<input type="file" accept=".json,application/json" hidden id="bk"></label></div>
+    <div class="setrow"><div class="lb">Restaurer une sauvegarde</div><label class="btn">${ic('upload')} Choisir la sauvegarde<input type="file" hidden id="bk"></label></div>
+    ${R0 ? `<div class="setrow" id="rst-preview"><div class="lb">Aperçu de la restauration</div><p class="desc">${esc(R0.name)}</p><p><b>${esc(describeBackup(R0.doc))}</b></p>
+      ${R0.bad ? `<p class="desc">${R0.bad} réponse${plural(R0.bad, '', 's')} illisible${plural(R0.bad, '', 's')} ser${R0.bad > 1 ? 'ont' : 'a'} ignorée${plural(R0.bad, '', 's')}.</p>` : ''}
+      <div class="alert">La progression actuelle de cet appareil sera remplacée par celle de la sauvegarde.</div>
+      <div class="row wrap"><button class="btn pri" id="rst-ok">${ic('check')} Restaurer</button><button class="btn" id="rst-no">Annuler</button></div></div>` : ''}
   </div>
   <h2>Signalements</h2><div class="grp"><div class="setrow"><p class="desc">${S.reports.length} signalement${plural(S.reports.length, '', 's')} d’erreur. Exportez-les et envoyez le fichier pour une mise à jour corrigée de la base.</p>
     <div class="row wrap"><button class="btn" id="rep-exp" ${S.reports.length ? '' : 'disabled'}>${ic('download')} Exporter</button><button class="btn" id="rep-clr" ${S.reports.length ? '' : 'disabled'}>Vider</button></div></div></div>
   <h2>Dates d’examen</h2><div class="grp"><div class="setrow"><p class="desc">Les révisions sont planifiées pour finir la veille de l’examen. Mettez les vraies dates dès qu’elles sont connues.</p>
     ${Object.keys(COURSES).filter(c => c !== 'TRANSV').map(c => `<div class="row between drow"><span>${esc(SHORT[c])}</span><input type="date" data-ex="${c}" value="${esc(S.settings.exams[c] || '')}"></div>`).join('')}</div>
-    <div class="setrow"><div class="lb">Taille de la séance du jour</div><div class="chips">${[10, 20, 30, 40].map(n => `<button class="chipb ${S.settings.dailyN === n ? 'on' : ''}" data-dn="${n}">${n} cartes</button>`).join('')}</div></div></div>
+    <div class="setrow"><div class="lb">Taille de la séance du jour</div>${chipGroup('Taille de la séance du jour', [10, 20, 30, 40].map(n => [n, `${n} cartes`]), S.settings.dailyN, 'dn')}</div></div>
   <h2>Apparence</h2><div class="grp">
-    <div class="setrow"><div class="lb">Thème</div><div class="chips">${[['auto', 'Automatique'], ['dark', 'Sombre'], ['light', 'Clair']].map(([k, l]) => `<button class="chipb ${S.prefs.theme === k ? 'on' : ''}" data-th="${k}">${l}</button>`).join('')}</div></div>
-    <div class="setrow"><div class="lb">Couleur</div><div class="chips">${ACCENTS.map(a => `<button class="chipb ${S.prefs.accent === a ? 'on' : ''}" data-ac="${a}">${a}</button>`).join('')}</div></div>
-    <div class="setrow"><div class="lb">Navigation</div><div class="chips">${[['auto', 'Automatique'], ['side', 'Latérale'], ['bottom', 'En bas']].map(([k, l]) => `<button class="chipb ${S.prefs.nav === k ? 'on' : ''}" data-nav="${k}">${l}</button>`).join('')}</div></div>
-    <div class="setrow"><div class="lb">Sons</div><div class="chips">${[['on', 'Activés'], ['off', 'Coupés']].map(([k, l]) => `<button class="chipb ${S.prefs.sound === k ? 'on' : ''}" data-snd="${k}">${l}</button>`).join('')}</div></div></div>
+    <div class="setrow"><div class="lb">Thème</div>${chipGroup('Thème', [['auto', 'Automatique'], ['dark', 'Sombre'], ['light', 'Clair']], S.prefs.theme, 'th')}</div>
+    <div class="setrow"><div class="lb">Couleur</div>${chipGroup('Couleur', ACCENTS.map(a => [a, `<i class="sw" style="--sw:${ACCENT_SW[a]}" aria-hidden="true"></i>${a[0].toUpperCase() + a.slice(1)}`]), S.prefs.accent, 'ac')}</div>
+    <div class="setrow"><div class="lb">Navigation</div>${chipGroup('Navigation', [['auto', 'Automatique'], ['side', 'Latérale'], ['bottom', 'En bas']], S.prefs.nav, 'nav')}</div>
+    <div class="setrow"><div class="lb">Sons</div>${chipGroup('Sons', [['on', 'Activés'], ['off', 'Coupés']], S.prefs.sound, 'snd')}</div></div>
   <h2>Installer sur iPad</h2><div class="grp"><div class="setrow"><p class="desc">Safari → Partager → « Sur l’écran d’accueil » → Ajouter. Ouvrez ensuite l’app depuis l’icône, puis importez la base ici. Stockage : ${S.mode === 'indexeddb' ? 'IndexedDB (persistant)' : '<b>mémoire seulement</b> (navigation privée ?)'}.</p></div></div>
-  <h2>Zone sensible</h2><div class="grp"><div class="setrow"><button class="btn ko" id="reset">Effacer la progression</button></div></div>
+  <h2>Zone sensible</h2><div class="grp"><div class="setrow"><p class="desc">Efface réponses et progression ; la base est gardée. Exportez une sauvegarde avant.</p><button class="btn ko" id="reset">Effacer la progression</button></div></div>
   <p class="mut" style="margin:22px 0">Manschaft · base hors du dépôt public · ${MOD} K : actions, ? : raccourcis</p></div>`;
   v.querySelector('#imp').addEventListener('change', e => importFiles(e.target.files));
   v.querySelector('#imp-ok')?.addEventListener('click', confirmImport);
@@ -521,26 +623,27 @@ function viewSettings(v) {
   v.querySelector('#exp-all').addEventListener('click', () => exportBackup(true));
   v.querySelector('#exp-prog').addEventListener('click', () => exportBackup(false));
   v.querySelector('#bk').addEventListener('change', e => importBackup(e.target.files[0]));
-  v.querySelector('#rep-exp')?.addEventListener('click', () => download(`manschaft-signalements-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(S.reports, null, 2)));
-  v.querySelector('#rep-clr')?.addEventListener('click', async () => { if (!confirm('Vider les signalements ?')) return; S.reports = []; await DB.kvSet('reports', []); render(); });
+  armConfirm(v.querySelector('#rst-ok'), doRestore, { armed: 'Appuyez encore pour remplacer la progression' });
+  v.querySelector('#rst-no')?.addEventListener('click', () => { S.pendingRestore = null; render(); });
+  v.querySelector('#rep-exp')?.addEventListener('click', () => saveFile(`manschaft-signalements-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(S.reports, null, 2)));
+  armConfirm(v.querySelector('#rep-clr'), async () => { S.reports = []; await DB.kvSet('reports', []); toast('Signalements vidés.'); render(); }, { armed: 'Appuyez encore pour vider' });
   v.querySelectorAll('[data-ex]').forEach(i => i.addEventListener('change', async () => { S.settings.exams[i.dataset.ex] = i.value; S.settings.examsSet = true; await saveSettings(); toast('Date enregistrée.'); }));
   v.querySelectorAll('[data-dn]').forEach(b => b.addEventListener('click', async () => { S.settings.dailyN = +b.dataset.dn; await saveSettings(); render(); }));
   v.querySelectorAll('[data-th]').forEach(b => b.addEventListener('click', () => { S.prefs.theme = b.dataset.th; savePrefs(); render(); }));
   v.querySelectorAll('[data-ac]').forEach(b => b.addEventListener('click', () => { S.prefs.accent = b.dataset.ac; savePrefs(); render(); }));
   v.querySelectorAll('[data-nav]').forEach(b => b.addEventListener('click', () => { S.prefs.nav = b.dataset.nav; savePrefs(); render(); }));
   v.querySelectorAll('[data-snd]').forEach(b => b.addEventListener('click', () => { S.prefs.sound = b.dataset.snd; savePrefs(); render(); }));
-  v.querySelector('#reset').addEventListener('click', async () => {
-    if (!confirm('Effacer toute la progression (la base est gardée) ? Pensez à exporter une sauvegarde avant.')) return;
+  armConfirm(v.querySelector('#reset'), async () => {
     await DB.transact([{ store: 'state', clear: true }, { store: 'attempts', clear: true }, { store: 'kv', del: 'run' }]);
     S.states = new Map(); S.attempts = []; S.run = null; rebuild(); toast('Progression effacée.'); render();
-  });
+  }, { armed: 'Appuyez encore : tout effacer' });
 }
 
 /* ---------------- clavier, palette ---------------- */
 let keyHandler = null;
 const overlay = initOverlay({
   getCommands: () => [
-    { label: 'Séance du jour', icon: 'bolt', run: () => { const p = daily(S.cards, S.states, { n: S.settings.dailyN, maxNew: Math.round(S.settings.dailyN * 0.75), exams: S.settings.exams }); if (p.length) startRun('Séance du jour', p.map(c => c.cid), 'daily'); } },
+    { label: 'Séance du jour', icon: 'bolt', run: () => { const p = daily(S.cards, S.states, { n: S.settings.dailyN, maxNew: Math.round(S.settings.dailyN * 0.75), exams: S.settings.exams }); if (p.length) startRun('Séance du jour', p.map(c => c.cid), 'daily'); else toast(S.items.size ? 'Rien à réviser pour l’instant : tout est à jour.' : 'Importez d’abord la base (Réglages).'); } },
     ...NAV.map(([r, l, i]) => ({ label: l, icon: i, run: () => go(r) })),
     ...COURSE_ORDER.map(c => ({ label: `S’entraîner : ${SHORT[c]}`, icon: 'train', run: () => go('train/' + c) })),
     { label: 'Importer / mettre à jour la base', icon: 'upload', run: () => go('settings') },
@@ -556,10 +659,16 @@ document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); overlay.openPalette(); return; }
   if ((e.metaKey || e.ctrlKey) && /^[1-6]$/.test(e.key)) { e.preventDefault(); go(NAV[+e.key - 1][0]); return; }
   if (e.key === '?' && !e.target.matches('input,textarea')) { overlay.openHelp(); return; }
+  // ⌘/Ctrl + Entrée compare la réponse rédigée même si le focus n'est plus dans le champ.
+  if (route().r === 'run' && (e.metaKey || e.ctrlKey) && e.key === 'Enter') { const c = document.querySelector('#cmp'); if (c) { e.preventDefault(); c.click(); } return; }
   if (route().r === 'run' && keyHandler && !e.metaKey && !e.ctrlKey) keyHandler(e);
 });
 window.addEventListener('hashchange', () => { keyHandler = null; clearInterval(viewSim.h); render(); window.scrollTo(0, 0); });
-window.addEventListener('resize', setWide);
+let lastW = window.innerWidth;
+window.addEventListener('resize', () => { setWide(); if ((lastW >= 480) !== (window.innerWidth >= 480)) renderNav(route().r); lastW = window.innerWidth; });
+// iOS peut suspendre l'app sans prévenir : on écrit la copie d'examen en cours dès que l'app passe en arrière-plan.
+document.addEventListener('visibilitychange', () => { if (document.hidden && S.sim) saveSim(true); });
+window.addEventListener('pagehide', () => { if (S.sim) saveSim(true); });
 
 /* ---------------- démarrage ---------------- */
 loadPrefs(); applyPrefs(); setWide();
