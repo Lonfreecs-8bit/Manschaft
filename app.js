@@ -110,7 +110,7 @@ function nextExam() {
 function emptyBase(v) {
   v.innerHTML = `<div class="page"><h1>Bienvenue</h1><p class="sub">Pour commencer, importez votre base de révision (fichier <b>.jsonl</b> reçu à part). Elle reste sur cet appareil.</p>
   <div class="grp"><div class="setrow"><div class="lb">Importer la base</div><p class="desc">Choisissez <b>base-allemand-L1S1-complete.jsonl</b> (ou un paquet) dans Fichiers.</p>
-  <label class="btn pri">${ic('upload')} Choisir le fichier<input type="file" accept=".jsonl,.json,.txt,application/json,text/plain" multiple hidden id="imp"></label></div></div>
+  <label class="btn pri">${ic('upload')} Choisir le fichier<input type="file" multiple hidden id="imp"></label></div></div>
   <p class="mut" style="margin-top:18px">Astuce : sur iPad, installez d’abord l’app (Partager → Sur l’écran d’accueil) puis ouvrez-la depuis l’icône avant d’importer.</p></div>`;
   v.querySelector('#imp').addEventListener('change', e => importFiles(e.target.files));
 }
@@ -492,7 +492,7 @@ function viewSettings(v) {
   v.innerHTML = `<div class="page"><h1>Réglages</h1>
   <h2>Base de révision</h2><div class="grp">
     <div class="setrow"><div class="lb">Importer ou mettre à jour la base</div><p class="desc">${nItems ? `${nItems} éléments${S.settings.lastImport ? `, mise à jour le ${new Date(S.settings.lastImport).toLocaleDateString('fr-FR')}` : ''}. ` : 'Aucune base. '}Un nouveau paquet complète la base sans effacer votre progression. Plusieurs fichiers possibles.</p>
-      <label class="btn pri">${ic('upload')} Choisir des fichiers<input type="file" accept=".jsonl,.json,.txt,application/json,text/plain" multiple hidden id="imp"></label></div>
+      <label class="btn pri">${ic('upload')} Choisir des fichiers<input type="file" multiple hidden id="imp"></label></div>
     ${P ? `<div class="setrow" id="imp-preview"><div class="lb">Aperçu de l’import</div><p class="desc">${esc(P.names.join(', '))}</p><p><b>${esc(describePlan(P.plan))}</b></p>
       ${P.errors.length ? `<div class="alert"><b>${P.errors.length} ligne${plural(P.errors.length, '', 's')} ignorée${plural(P.errors.length, '', 's')} :</b><br>${P.errors.slice(0, 8).map(esc).join('<br>')}${P.errors.length > 8 ? '<br>…' : ''}</div>` : ''}
       <div class="row wrap"><button class="btn pri" id="imp-ok" ${P.plan.add.length + P.plan.update.length + P.plan.del.length ? '' : 'disabled'}>${ic('check')} Importer</button><button class="btn" id="imp-no">Annuler</button></div></div>` : ''}
