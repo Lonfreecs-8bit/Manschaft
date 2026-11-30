@@ -8,6 +8,7 @@ import { daily, pick, mastery, unitsOf, resolveSim, simScore, xpFor, levelFor, D
 import { buildBackup, validateBackup, describeBackup, cleanAttempts, looksLikeBackup, mergeBackup, describeMerge } from './backup.js';
 import { BADGES, badgeCtx, earnedIds, titleFor } from './badges.js';
 import * as TR from './translate.js';
+import { startSplash, greeting, wordOfDay } from './splash.js';
 import { ic, flame } from './icons.js';
 import * as FX from './fx.js';
 import * as M from './motion.js';
@@ -26,7 +27,7 @@ const COURSE_ORDER = ['EGAL05', 'EGAL04', 'EGAL01', 'EGAL02', 'EGAL06', 'TRANSV'
 const UMLAUTS = ['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü', '„', '“'];
 const ACCENTS = ['glace', 'bleu', 'violet', 'rose', 'vert', 'ambre', 'graphite'];
 const ACCENT_SW = { glace: '#6FD3FF', bleu: '#6C9BFF', violet: '#B9A4FF', rose: '#FF9CC8', vert: '#5FD9A0', ambre: '#FFC15A', graphite: '#9AA0AA' };
-const DEF_PREFS = { theme: 'auto', accent: 'glace', nav: 'auto', sound: 'on', swipe: 'on', trans: 'off' };
+const DEF_PREFS = { theme: 'auto', accent: 'glace', nav: 'auto', sound: 'on', swipe: 'on', trans: 'off', splash: 'full' };
 const DEF_SETTINGS = { exams: { ...DEFAULT_EXAMS }, dailyN: 20, lastImport: null, packs: [] };
 
 const S = {
@@ -686,6 +687,7 @@ function viewSettings(v) {
     <div class="setrow"><div class="lb">Couleur</div>${chipGroup('Couleur', ACCENTS.map(a => [a, `<i class="sw" style="--sw:${ACCENT_SW[a]}" aria-hidden="true"></i>${a[0].toUpperCase() + a.slice(1)}`]), S.prefs.accent, 'ac')}</div>
     <div class="setrow"><div class="lb">Navigation</div>${chipGroup('Navigation', [['auto', 'Automatique'], ['side', 'Latérale'], ['bottom', 'En bas']], S.prefs.nav, 'nav')}</div>
     <div class="setrow"><div class="lb">Sons</div>${chipGroup('Sons', [['on', 'Activés'], ['off', 'Coupés']], S.prefs.sound, 'snd')}</div>
+    <div class="setrow"><div class="lb">Écran d’ouverture</div><p class="desc">Animation à chaque ouverture, avec une astuce et votre mot du jour. Un toucher (ou Entrée) la passe.</p>${chipGroup('Écran d’ouverture', [['full', 'Complet'], ['short', 'Court'], ['off', 'Aucun']], S.prefs.splash, 'spl')}</div>
     <div class="setrow"><div class="lb">Glisser pour changer d’écran</div><p class="desc">Sur tablette ou téléphone : un glissement horizontal passe à l’écran voisin (jamais pendant une séance).</p>${chipGroup('Glisser pour changer d’écran', [['on', 'Activé'], ['off', 'Coupé']], S.prefs.swipe, 'swp')}</div></div>
   <h2>Traduction</h2><div class="grp"><div class="setrow"><div class="lb">Traduire en français</div>
     <p class="desc">Ajoute un bouton « FR » (touche <kbd>T</kbd>) sur les énoncés et textes en allemand : on traduit ou on masque d’un toucher. Aucun texte n’est envoyé en ligne : la traduction vient de la base ou du traducteur intégré au navigateur.</p>
@@ -710,6 +712,7 @@ function viewSettings(v) {
   v.querySelectorAll('[data-ac]').forEach(b => b.addEventListener('click', () => { S.prefs.accent = b.dataset.ac; savePrefs(); render(); }));
   v.querySelectorAll('[data-nav]').forEach(b => b.addEventListener('click', () => { S.prefs.nav = b.dataset.nav; savePrefs(); render(); }));
   v.querySelectorAll('[data-snd]').forEach(b => b.addEventListener('click', () => { S.prefs.sound = b.dataset.snd; savePrefs(); render(); }));
+  v.querySelectorAll('[data-spl]').forEach(b => b.addEventListener('click', () => { S.prefs.splash = b.dataset.spl; savePrefs(); render(); toast(b.dataset.spl === 'off' ? 'Écran d’ouverture désactivé.' : 'Il s’affichera à la prochaine ouverture.'); }));
   v.querySelectorAll('[data-swp]').forEach(b => b.addEventListener('click', () => { S.prefs.swipe = b.dataset.swp; savePrefs(); render(); }));
   v.querySelectorAll('[data-trn]').forEach(b => b.addEventListener('click', () => { S.prefs.trans = b.dataset.trn; savePrefs(); render(); }));
   TR.availability().then(a => { const el = v.querySelector('#trstat'); if (el) el.textContent = a === 'device' ? 'Traducteur de l’appareil : prêt.' : a === 'download' ? 'Traducteur de l’appareil : un modèle sera téléchargé une seule fois à la première traduction.' : 'Traducteur de l’appareil : indisponible ici (Safari / iPad). Seules les traductions fournies par la base s’afficheront.'; });
@@ -776,7 +779,21 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && S.s
 window.addEventListener('pagehide', () => { if (S.sim) saveSim(true); });
 
 /* ---------------- démarrage ---------------- */
+// Texte d'accueil de l'écran d'ouverture : salutation du moment, niveau, série, cartes du jour, mot du jour (données de l'appareil).
+function openingInfo() {
+  try {
+    const now = Date.now(), g = greeting(new Date(now).getHours());
+    if (!S.items.size) return { hello: `${g} ! Bienvenue.` };
+    const st = streak(activeDays(S.attempts), now), n = daily(S.cards, S.states, { n: S.settings.dailyN, maxNew: Math.round(S.settings.dailyN * 0.75), exams: S.settings.exams, now }).length;
+    const bits = [`Niveau ${levelFor(S.xp).n}`];
+    if (st > 0) bits.push(`${st} jour${plural(st, '', 's')} de suite`);
+    bits.push(n ? `${n} carte${plural(n, '', 's')} du jour` : 'tout est à jour');
+    return { hello: `${g} ! ${bits.join(' · ')}`, word: wordOfDay([...S.items.values()], dayKey(now)) };
+  } catch (e) { return {}; }
+}
 loadPrefs(); applyPrefs(); setWide();
-load().then(render).catch(e => { console.error(e); $('#view').innerHTML = `<div class="page"><h1>Erreur au démarrage</h1><p class="sub">${esc(e.message)}</p></div>`; });
+const splash = startSplash(S.prefs.splash, { touch: typeof matchMedia === 'function' && matchMedia('(hover: none)').matches });
+load().then(render).catch(e => { console.error(e); $('#view').innerHTML = `<div class="page"><h1>Erreur au démarrage</h1><p class="sub">${esc(e.message)}</p></div>`; })
+  .finally(() => splash.ready(openingInfo()));
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 export { S }; // pour les tests du navigateur
