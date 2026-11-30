@@ -25,3 +25,14 @@ export function doneToday(attempts, now = Date.now()) {
   const k = dayKey(now);
   return attempts.filter(a => a.mode === 'daily' && dayKey(a.ts) === k).length;
 }
+
+// Plus longue série de jours consécutifs actifs (historique complet).
+export function bestStreak(days) {
+  const ks = [...days].sort((a, b) => a - b); let best = 0, run = 0, prev = null;
+  for (const k of ks) {
+    const d = new Date(Math.floor(k / 10000), Math.floor(k / 100) % 100 - 1, k % 100, 12);
+    run = prev !== null && Math.round((d - prev) / 86400000) === 1 ? run + 1 : 1;
+    best = Math.max(best, run); prev = d;
+  }
+  return best;
+}

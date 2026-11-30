@@ -5,7 +5,9 @@ import { parseJsonl, planMerge, describePlan, COURSES, SHORT, courseName } from 
 import { checkOne, checkMany, checkNoun, keywordsFound } from './check.js';
 import { allCards, kindOf, KINDS } from './cards.js';
 import { daily, pick, mastery, unitsOf, resolveSim, simScore, xpFor, levelFor, DEFAULT_EXAMS, isDue } from './plan.js';
-import { buildBackup, validateBackup, describeBackup, cleanAttempts, looksLikeBackup } from './backup.js';
+import { buildBackup, validateBackup, describeBackup, cleanAttempts, looksLikeBackup, mergeBackup, describeMerge } from './backup.js';
+import { BADGES, badgeCtx, earnedIds, titleFor } from './badges.js';
+import * as TR from './translate.js';
 import { ic, flame } from './icons.js';
 import * as FX from './fx.js';
 import * as M from './motion.js';
@@ -24,12 +26,12 @@ const COURSE_ORDER = ['EGAL05', 'EGAL04', 'EGAL01', 'EGAL02', 'EGAL06', 'TRANSV'
 const UMLAUTS = ['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü', '„', '“'];
 const ACCENTS = ['glace', 'bleu', 'violet', 'rose', 'vert', 'ambre', 'graphite'];
 const ACCENT_SW = { glace: '#6FD3FF', bleu: '#6C9BFF', violet: '#B9A4FF', rose: '#FF9CC8', vert: '#5FD9A0', ambre: '#FFC15A', graphite: '#9AA0AA' };
-const DEF_PREFS = { theme: 'auto', accent: 'glace', nav: 'auto', sound: 'on' };
+const DEF_PREFS = { theme: 'auto', accent: 'glace', nav: 'auto', sound: 'on', swipe: 'on', trans: 'off' };
 const DEF_SETTINGS = { exams: { ...DEFAULT_EXAMS }, dailyN: 20, lastImport: null, packs: [] };
 
 const S = {
   items: new Map(), cards: [], cardById: new Map(), states: new Map(), attempts: [], settings: { ...DEF_SETTINGS },
-  prefs: { ...DEF_PREFS }, run: null, reports: [], lastBackup: null, xp: 0, mode: 'indexeddb', pendingImport: null, pendingRestore: null, sim: null,
+  prefs: { ...DEF_PREFS }, run: null, reports: [], lastBackup: null, xp: 0, mode: 'indexeddb', pendingImport: null, pendingRestore: null, sim: null, badgesSeen: null, trToggle: null,
 };
 
 /* ---------------- préférences (par appareil) ---------------- */
@@ -55,6 +57,8 @@ async function load(reopen = true) {
   S.settings.exams = { ...DEFAULT_EXAMS, ...(S.settings.exams || {}) };
   S.run = (await DB.kvGet('run')) || null;
   S.sim = (await DB.kvGet('sim')) || null; // examen blanc en cours : survit à une suspension d'iOS
+  S.badgesSeen = (await DB.kvGet('badgesSeen')) || null;
+  TR.loadCache(await DB.kvGet('trcache'));
   S.reports = (await DB.kvGet('reports')) || [];
   S.lastBackup = (await DB.kvGet('lastBackup')) || null;
   rebuild();
@@ -63,7 +67,10 @@ function rebuild() {
   S.cards = allCards([...S.items.values()]);
   S.cardById = new Map(S.cards.map(c => [c.cid, c]));
   S.xp = S.attempts.reduce((t, a) => t + xpFor(a.sc), 0);
+  // Premier lancement de cette version : tout l'acquis est « déjà vu » (pas de pluie de bannières).
+  if (!S.badgesSeen) { S.badgesSeen = earnedNow(); DB.kvSet('badgesSeen', S.badgesSeen).catch(() => {}); }
 }
+const earnedNow = () => earnedIds(badgeCtx({ attempts: S.attempts, states: S.states, mastery: mastery(S.cards, S.states), levelN: levelFor(S.xp).n }));
 const saveSettings = () => DB.kvSet('settings', S.settings);
 const saveRun = () => (S.run ? DB.kvSet('run', S.run) : DB.kvDel('run'));
 // Copie d'examen blanc : enregistrée 400 ms après la dernière frappe, ou tout de suite (now = true).
@@ -97,6 +104,36 @@ function armConfirm(btn, action, { armed = 'Appuyez encore pour confirmer', need
 // Groupe de pastilles à choix unique. opts : [[valeur, libellé HTML]] ; attr : nom de l'attribut data-*.
 const chipGroup = (label, opts, cur, attr) => `<div class="chips" role="radiogroup" aria-label="${esc(label)}">${opts.map(([k, l]) =>
   `<button class="chipb ${String(cur) === String(k) ? 'on' : ''}" role="radio" aria-checked="${String(cur) === String(k)}" data-${attr}="${esc(k)}">${l}</button>`).join('')}</div>`;
+/* ---------------- récompenses : bannières une à une, jamais bloquantes ---------------- */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const celQ = []; let celBusy = false;
+function celebrate(c, delay = 0) { celQ.push({ c, delay }); pumpCel(); }
+async function pumpCel() {
+  if (celBusy) return; celBusy = true;
+  while (celQ.length) {
+    const { c, delay } = celQ.shift();
+    if (delay) await sleep(delay);
+    const el = document.createElement('div');
+    el.className = 'cel ' + c.kind; el.setAttribute('aria-hidden', 'true');
+    el.innerHTML = `<div class="cel-ic">${ic(c.icon, { size: 26 })}</div><div><b>${esc(c.title)}</b><small>${esc(c.sub)}</small></div>`;
+    document.body.appendChild(el); $('#sr').textContent = `${c.title}. ${c.sub}`;
+    requestAnimationFrame(() => el.classList.add('on'));
+    FX.chime(c.kind === 'level' ? 'level' : 'badge');
+    await sleep(2400); el.classList.remove('on'); await sleep(300); el.remove();
+  }
+  celBusy = false;
+}
+// Après chaque réponse : passage de niveau, nouveaux badges (la bannière de niveau est décalée pour ne pas couvrir celle du badge).
+function rewards(level0) {
+  const lv = levelFor(S.xp).n;
+  const fresh = earnedNow().filter(id => !S.badgesSeen.includes(id));
+  if (fresh.length) { S.badgesSeen = [...S.badgesSeen, ...fresh]; DB.kvSet('badgesSeen', S.badgesSeen).catch(() => {}); }
+  for (const id of fresh) { const b = BADGES.find(x => x.id === id); celebrate({ kind: 'badge', title: `Badge : ${b.name}`, sub: b.desc, icon: 'trophy' }); }
+  if (lv > level0) celebrate({ kind: 'level', title: `Niveau ${lv}`, sub: titleFor(lv), icon: 'star' }, fresh.length ? 700 : 0);
+}
+// Après restauration / fusion : les badges déjà acquis ne déclenchent pas de bannière.
+function silentBadges() { S.badgesSeen = [...new Set([...(S.badgesSeen || []), ...earnedNow()])]; return DB.kvSet('badgesSeen', S.badgesSeen).catch(() => {}); }
+
 const NAV = [
   ['home', 'Accueil', 'home'], ['train', 'S’entraîner', 'train'], ['sims', 'Examens', 'exam'],
   ['texts', 'Textes', 'book'], ['stats', 'Progrès', 'stats'], ['settings', 'Réglages', 'settings'],
@@ -117,6 +154,7 @@ function route() {
 async function render() {
   const { r, arg } = route();
   document.body.dataset.route = (r === 'run' || r === 'sim') ? 'q' : r;
+  S.trToggle = null;
   renderNav(r);
   const v = $('#view');
   const views = { home: viewHome, train: viewTrain, run: viewRun, sims: viewSims, sim: viewSim, texts: viewTexts, text: viewText, stats: viewStats, settings: viewSettings };
@@ -222,10 +260,28 @@ async function record(card, sc, verdict) {
   const schedSc = sc === 1 ? 1 : sc >= 0.5 ? 0.7 : 0;
   const st = { id: card.cid, ...nextState(prev, schedSc, now, examDateFor(card.course)), n: (prev?.n || 0) + 1, fails: (prev?.fails || 0) + (sc < 1 ? 1 : 0), last: now };
   const att = { cid: card.cid, iid: card.iid, course: card.course, sc, ts: now };
+  const level0 = levelFor(S.xp).n;
   S.states.set(card.cid, st); S.attempts.push(att); S.xp += xpFor(sc);
   S.run.results.push({ cid: card.cid, sc, verdict });
   S.run.i++;
   await DB.transact([{ store: 'state', put: st }, { store: 'attempts', put: att }, { store: 'kv', put: S.run, key: 'run' }]);
+  rewards(level0);
+}
+// Retour immédiat au succès : « +12 XP » qui s'envole depuis le bouton, éclats si parfait.
+const xpFx = (el, sc) => { if (sc > 0) FX.floatText(el, `+${xpFor(sc)} XP`, sc === 1 ? 'ok' : ''); if (sc === 1) FX.burstFrom(el, { n: 34 }); };
+/* ---------------- traduction en français (sur l'appareil) ---------------- */
+const trButton = () => `<button type="button" class="trbtn" id="tr" aria-pressed="false" title="Traduire en français (touche T)">FR <kbd>T</kbd></button>`;
+function bindTranslate(v, tgt) {
+  const btn = v.querySelector('#tr'), box = v.querySelector('#trout'); if (!btn || !box) return;
+  const toggle = async () => {
+    if (!box.hidden) { box.hidden = true; btn.setAttribute('aria-pressed', 'false'); return; }
+    box.hidden = false; btn.setAttribute('aria-pressed', 'true'); box.className = 'trbox'; box.textContent = 'Traduction…';
+    const r = await TR.translate(tgt);
+    if (box.hidden || !box.isConnected) return;
+    if (r.ok) { box.innerHTML = `<small class="mut">Traduction ${r.src === 'base' ? '(fournie par la base)' : '(automatique, sur l’appareil : à prendre comme une aide)'}</small><div>${nl(r.text)}</div>`; if (r.fresh) DB.kvSet('trcache', TR.dumpCache()).catch(() => {}); }
+    else { box.classList.add('err'); box.textContent = r.why === 'none' ? 'Traduction indisponible sur cet appareil (Safari / iPad : pas encore pris en charge). Elle s’affiche si la base fournit les traductions (champ « q_fr »).' : 'La traduction a échoué : réessayez.'; }
+  };
+  btn.addEventListener('click', toggle); S.trToggle = toggle;
 }
 function viewRun(v) {
   const R = S.run;
@@ -234,14 +290,16 @@ function viewRun(v) {
   const card = S.cardById.get(R.list[R.i]);
   if (!card) { R.i++; saveRun(); return render(); }
   const item = S.items.get(card.iid);
+  const tgt = S.prefs.trans === 'on' ? TR.target(item) : null;
   v.innerHTML = `<div class="prog"><i style="--p:${(R.i / R.list.length).toFixed(3)}"></i></div>
   <div class="page qpage"><div class="crumb"><div class="grow"><b class="num">${R.i + 1}/${R.list.length}</b> · ${esc(SHORT[card.course] || card.course)} · ${esc(card.unit)}</div>
     <button class="quit" id="quit">${ic('x', { size: 18 })} Quitter</button></div>
-    <div class="card"><div class="row between"><span class="tag">${esc(card.label || '')}</span>${card.review === 'a_verifier' ? `<span class="pill wa" title="Réponse rédigée par Claude, à vérifier avec le cours">à vérifier</span>` : ''}</div>
-    <div class="qtext ${card.prompt.length > 140 ? 'long' : ''}" lang="${card.mode === 'flash' && card.lang === 'fr' ? 'de' : ''}">${nl(card.prompt)}</div>
+    <div class="card"><div class="row between"><span class="tag">${esc(card.label || '')}</span><span class="row">${card.review === 'a_verifier' ? `<span class="pill wa" title="Réponse rédigée par Claude, à vérifier avec le cours">à vérifier</span>` : ''}${tgt ? trButton() : ''}</span></div>
+    <div class="qtext ${card.prompt.length > 140 ? 'long' : ''}" lang="${card.mode === 'flash' && card.lang === 'fr' ? 'de' : ''}">${nl(card.prompt)}</div>${tgt ? '<div class="trbox" id="trout" hidden></div>' : ''}
     <div id="zone"></div></div>
     <div class="row between foot"><button class="linkbtn" id="report">${ic('errors', { size: 16 })} Signaler une erreur</button><span class="mut">${item && item.src && item.src.file ? esc(String(item.src.file).slice(0, 60)) : ''}</span></div></div>`;
   v.querySelector('#quit').addEventListener('click', () => go('home'));
+  if (tgt) bindTranslate(v, tgt);
   v.querySelector('#report').addEventListener('click', () => reportPanel(v.querySelector('.qpage'), card.iid));
   const z = v.querySelector('#zone');
   keyHandler = null; // le raccourci de la carte précédente ne doit jamais agir sur celle-ci
@@ -260,7 +318,7 @@ function feedback(z, verdict, html, card, { canOverride = false, onNext }) {
   const nx = fb.querySelector('#nx'); nx.focus({ preventScroll: true });
   let sc = verdict === 'juste' ? 1 : verdict === 'presque' ? 0.5 : 0;
   fb.querySelector('#ovr')?.addEventListener('click', e => { sc = 1; verdict = 'juste'; fb.className = 'fb ok'; fb.querySelector('b').textContent = 'Juste (corrigé par vous)'; e.target.remove(); nx.focus(); });
-  nx.addEventListener('click', async () => { nx.disabled = true; await (onNext ? onNext(sc, verdict) : record(card, sc, verdict)); render(); });
+  nx.addEventListener('click', async () => { nx.disabled = true; xpFx(nx, sc); await (onNext ? onNext(sc, verdict) : record(card, sc, verdict)); render(); });
 }
 // Fait apparaître un retour qui serait sous le bord de l'écran (sans saut si déjà visible).
 const showIn = el => requestAnimationFrame(() => el.scrollIntoView && el.scrollIntoView({ block: 'nearest', behavior: M.reduced() ? 'auto' : 'smooth' }));
@@ -317,7 +375,7 @@ function zoneFlash(z, card) {
 }
 const gradeButtons = (sel = null) => `<div class="grades" role="group" aria-label="Auto-évaluation"><button class="btn ko ${sel === 0 ? 'sug' : ''}" data-g="0"><kbd>1</kbd>À revoir</button><button class="btn wa ${sel === 0.5 ? 'sug' : ''}" data-g="0.5"><kbd>2</kbd>Presque</button><button class="btn ok ${sel === 1 ? 'sug' : ''}" data-g="1"><kbd>3</kbd>Je savais</button></div>`;
 function bindGrades(z, card, onGrade) {
-  const done = async g => { z.querySelectorAll('[data-g]').forEach(b => (b.disabled = true)); if (g === 1) FX.chime('perfect'); if (onGrade) await onGrade(g); else await record(card, g, g === 1 ? 'juste' : g ? 'presque' : 'faux'); render(); };
+  const done = async g => { z.querySelectorAll('[data-g]').forEach(b => (b.disabled = true)); xpFx(z.querySelector(`[data-g="${g}"]`), g); if (g === 1) FX.chime('perfect'); if (onGrade) await onGrade(g); else await record(card, g, g === 1 ? 'juste' : g ? 'presque' : 'faux'); render(); };
   z.querySelectorAll('[data-g]').forEach(b => b.addEventListener('click', () => done(+b.dataset.g)));
   // Le focus passe sur la note suggérée (ou « Je savais ») : Entrée valide, 1/2/3 restent disponibles.
   const first = z.querySelector('[data-g].sug') || z.querySelector('[data-g="1"]');
@@ -482,11 +540,13 @@ function viewText(v, id) {
   const list = (t, a) => a && a.length ? `<h2>${t}</h2><ul class="ul">${a.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
   v.innerHTML = `<div class="page"><a class="linkbtn back" href="#texts">${ic('back', { size: 18 })} Textes</a><h1>${esc(p.title)}</h1><p class="sub">${esc(p.author)} (${esc(p.life || '')}) · ${p.year}</p>
     ${p.review === 'a_verifier' ? '<div class="alert">Fiche rédigée par Claude d’après le cours : à vérifier.</div>' : ''}
-    <div class="grp"><pre class="poemtext" lang="de">${esc(p.text)}</pre></div>
+    ${S.prefs.trans === 'on' && TR.target(p) ? `<div class="row" style="margin-bottom:8px">${trButton()}</div>` : ''}
+    <div class="grp"><pre class="poemtext" lang="de">${esc(p.text)}</pre>${S.prefs.trans === 'on' ? '<div class="trbox" id="trout" hidden></div>' : ''}</div>
     <h2>Contexte</h2><p>${esc(p.context)}</p><h2>Forme</h2><p>${esc(p.form)}</p>
     ${list('Thèmes', p.themes)}${list('Procédés', p.devices)}${list('Plan possible', p.plan)}${list('Questions du TD', p.questions)}
-    <div class="acts0" style="margin-top:22px">${n ? `<button class="btn pri" id="tr">${ic('bolt')} ${n} question${plural(n, '', 's')} sur ce texte</button>` : ''}<a class="btn" href="#sims">Examen blanc sur ce texte</a></div></div>`;
-  v.querySelector('#tr')?.addEventListener('click', () => startRun(`${last} : questions`, S.cards.filter(c => c.course === 'EGAL04' && c.unit === last).map(c => c.cid), 'free'));
+    <div class="acts0" style="margin-top:22px">${n ? `<button class="btn pri" id="trq">${ic('bolt')} ${n} question${plural(n, '', 's')} sur ce texte</button>` : ''}<a class="btn" href="#sims">Examen blanc sur ce texte</a></div></div>`;
+  if (S.prefs.trans === 'on' && TR.target(p)) bindTranslate(v, TR.target(p));
+  v.querySelector('#trq')?.addEventListener('click', () => startRun(`${last} : questions`, S.cards.filter(c => c.course === 'EGAL04' && c.unit === last).map(c => c.cid), 'free'));
 }
 
 /* ---------------- progrès ---------------- */
@@ -498,12 +558,15 @@ function viewStats(v) {
   const week = S.attempts.filter(a => a.ts > now - 7 * DAY), wr = week.length ? week.reduce((t, a) => t + a.sc, 0) / week.length : 0;
   const fails = [...S.states.values()].filter(s => s.fails).sort((a, b) => b.fails - a.fails).slice(0, 12);
   const hist = (S.settings.simHist || []).slice(-8).reverse();
+  const got = new Set(earnedNow());
   v.innerHTML = `<div class="page wide"><h1>Progrès</h1>
     <div class="grp"><div class="kpis"><div><label>Réponses</label><b class="num">${S.attempts.length}</b></div><div><label>Réussite 7 j</label><b class="num">${Math.round(wr * 100)}<small> %</small></b></div><div><label>Série</label><b class="num">${streak(activeDays(S.attempts), now)}<small> j</small></b></div><div><label>Niveau</label><b class="num">${levelFor(S.xp).n}<small> · ${S.xp} XP</small></b></div></div></div>
     <h2>14 derniers jours</h2><div class="grp"><div class="chart">${days.map(([t, a]) => `<div class="cb" title="${new Date(t).toLocaleDateString('fr-FR')} : ${a.length}"><i style="--h:${(a.length / max).toFixed(3)}"></i><span>${new Date(t).getDate()}</span></div>`).join('')}</div></div>
     <h2>Maîtrise par cours</h2><div class="grp">${COURSE_ORDER.filter(c => m[c]).map(c => { const o = m[c]; return `<div class="mrow"><b>${esc(SHORT[c])}</b><div class="bar two"><i style="--p:${(o.seen / o.total).toFixed(3)}"></i><i class="solid" style="--p:${(o.solid / o.total).toFixed(3)}"></i></div><span class="mut num">${o.solid}/${o.total} acquises</span></div>`; }).join('')}<p class="note2 mut">Clair : cartes vues · foncé : acquises (intervalle ≥ 8 jours).</p></div>
     ${hist.length ? `<h2>Examens blancs</h2><div class="grp">${hist.map(h => { const s = S.items.get(h.id); return `<div class="mrow"><b>${esc(s ? s.title : h.id)}</b><span class="grow"></span><span class="num">${frNum(h.got)}/${h.max}</span><span class="mut">${new Date(h.ts).toLocaleDateString('fr-FR')}</span></div>`; }).join('')}</div>` : ''}
-    ${fails.length ? `<h2>Erreurs fréquentes</h2>${fails.map(s => { const c = S.cardById.get(s.id); return c ? `<div class="item">${esc(c.prompt.slice(0, 140))}<small>${s.fails} erreur${plural(s.fails, '', 's')} · ${esc(SHORT[c.course])}</small></div>` : ''; }).join('')}<button class="btn" id="redo">${ic('errors')} Revoir ces cartes</button>` : ''}</div>`;
+    ${fails.length ? `<h2>Erreurs fréquentes</h2>${fails.map(s => { const c = S.cardById.get(s.id); return c ? `<div class="item">${esc(c.prompt.slice(0, 140))}<small>${s.fails} erreur${plural(s.fails, '', 's')} · ${esc(SHORT[c.course])}</small></div>` : ''; }).join('')}<button class="btn" id="redo">${ic('errors')} Revoir ces cartes</button>` : ''}
+    <h2>Récompenses</h2><div class="grp"><div class="pad"><p class="mut">${got.size}/${BADGES.length} badges · Niveau ${levelFor(S.xp).n}, ${titleFor(levelFor(S.xp).n)}. Juste : ${xpFor(1)} XP, presque : ${xpFor(0.5)} XP, faux : 0. Le niveau n commence à 50 × (n − 1) × n XP.</p>
+      <div class="badges">${BADGES.map(b => `<div class="bdg ${got.has(b.id) ? 'got' : ''}"><span class="bdg-ic">${ic(got.has(b.id) ? 'trophy' : 'lock', { size: 22 })}</span><b>${esc(b.name)}</b><small>${esc(got.has(b.id) ? b.desc : 'À débloquer : ' + b.desc)}</small></div>`).join('')}</div></div></div></div>`;
   v.querySelector('#redo')?.addEventListener('click', () => startRun('Erreurs fréquentes', fails.map(s => s.id).filter(id => S.cardById.has(id)), 'free'));
 }
 
@@ -568,20 +631,28 @@ function previewRestore(name, text) {
   let doc; try { doc = JSON.parse(text); } catch (e) { toast('Fichier illisible : choisissez un fichier « manschaft-sauvegarde-….json ».'); return false; }
   const v = validateBackup(doc); if (!v.ok) { toast(`Impossible de restaurer : ${v.errors[0]}.`, 4000); return false; }
   const bad = doc.attempts.length - cleanAttempts(doc.attempts).length;
-  S.pendingRestore = { doc, name, bad };
+  S.pendingRestore = { doc, name, bad, mode: 'merge' };
   return true;
 }
 async function importBackup(file) {
   if (!file) return;
   if (previewRestore(file.name, await file.text())) { render(); scrollToId('rst-preview'); }
 }
+const localSnapshot = () => ({ states: [...S.states.values()], attempts: S.attempts, reports: S.reports, items: [...S.items.values()], settings: S.settings });
 async function doRestore() {
   const R0 = S.pendingRestore; if (!R0) return;
   const doc = R0.doc;
+  if (R0.mode === 'merge') {
+    const m = mergeBackup(localSnapshot(), doc);
+    const mops = [...m.states.map(x => ({ store: 'state', put: x })), ...m.addAttempts.map(a => ({ store: 'attempts', put: a })), ...m.addItems.map(i => ({ store: 'items', put: i })),
+      { store: 'kv', put: m.settings, key: 'settings' }, { store: 'kv', put: m.reports, key: 'reports' }];
+    await DB.transact(mops); S.pendingRestore = null; await load(false); await silentBadges();
+    toast(`Fusion faite : ${describeMerge(m.counts)}.`, 4500); render(); return;
+  }
   const ops = [{ store: 'state', clear: true }, { store: 'attempts', clear: true }, ...doc.states.map(s => ({ store: 'state', put: s })), ...cleanAttempts(doc.attempts).map(a => ({ store: 'attempts', put: a }))];
   if (doc.items && doc.items.length) { ops.push({ store: 'items', clear: true }, ...doc.items.map(i => ({ store: 'items', put: i }))); }
   ops.push({ store: 'kv', put: { ...DEF_SETTINGS, ...(doc.settings || {}) }, key: 'settings' }, { store: 'kv', put: doc.reports || [], key: 'reports' });
-  await DB.transact(ops); S.pendingRestore = null; await load(false); toast('Sauvegarde restaurée.'); render();
+  await DB.transact(ops); S.pendingRestore = null; await load(false); await silentBadges(); toast('Sauvegarde restaurée.'); render();
 }
 function viewSettings(v) {
   const P = S.pendingImport;
@@ -601,8 +672,9 @@ function viewSettings(v) {
     <div class="setrow"><div class="lb">Restaurer une sauvegarde</div><label class="btn">${ic('upload')} Choisir la sauvegarde<input type="file" hidden id="bk"></label></div>
     ${R0 ? `<div class="setrow" id="rst-preview"><div class="lb">Aperçu de la restauration</div><p class="desc">${esc(R0.name)}</p><p><b>${esc(describeBackup(R0.doc))}</b></p>
       ${R0.bad ? `<p class="desc">${R0.bad} réponse${plural(R0.bad, '', 's')} illisible${plural(R0.bad, '', 's')} ser${R0.bad > 1 ? 'ont' : 'a'} ignorée${plural(R0.bad, '', 's')}.</p>` : ''}
-      <div class="alert">La progression actuelle de cet appareil sera remplacée par celle de la sauvegarde.</div>
-      <div class="row wrap"><button class="btn pri" id="rst-ok">${ic('check')} Restaurer</button><button class="btn" id="rst-no">Annuler</button></div></div>` : ''}
+      ${chipGroup('Mode de restauration', [['merge', 'Fusionner (garde les deux)'], ['replace', 'Remplacer']], R0.mode, 'rm')}
+      ${R0.mode === 'merge' ? `<p class="desc" style="margin-top:10px">Avec cet appareil : ${esc(describeMerge(mergeBackup(localSnapshot(), R0.doc).counts))}. Rien n’est supprimé.</p>` : '<div class="alert">La progression actuelle de cet appareil sera remplacée par celle de la sauvegarde.</div>'}
+      <div class="row wrap" style="margin-top:12px"><button class="btn pri" id="rst-ok">${ic('check')} ${R0.mode === 'merge' ? 'Fusionner' : 'Remplacer'}</button><button class="btn" id="rst-no">Annuler</button></div></div>` : ''}
   </div>
   <h2>Signalements</h2><div class="grp"><div class="setrow"><p class="desc">${S.reports.length} signalement${plural(S.reports.length, '', 's')} d’erreur. Exportez-les et envoyez le fichier pour une mise à jour corrigée de la base.</p>
     <div class="row wrap"><button class="btn" id="rep-exp" ${S.reports.length ? '' : 'disabled'}>${ic('download')} Exporter</button><button class="btn" id="rep-clr" ${S.reports.length ? '' : 'disabled'}>Vider</button></div></div></div>
@@ -613,7 +685,11 @@ function viewSettings(v) {
     <div class="setrow"><div class="lb">Thème</div>${chipGroup('Thème', [['auto', 'Automatique'], ['dark', 'Sombre'], ['light', 'Clair']], S.prefs.theme, 'th')}</div>
     <div class="setrow"><div class="lb">Couleur</div>${chipGroup('Couleur', ACCENTS.map(a => [a, `<i class="sw" style="--sw:${ACCENT_SW[a]}" aria-hidden="true"></i>${a[0].toUpperCase() + a.slice(1)}`]), S.prefs.accent, 'ac')}</div>
     <div class="setrow"><div class="lb">Navigation</div>${chipGroup('Navigation', [['auto', 'Automatique'], ['side', 'Latérale'], ['bottom', 'En bas']], S.prefs.nav, 'nav')}</div>
-    <div class="setrow"><div class="lb">Sons</div>${chipGroup('Sons', [['on', 'Activés'], ['off', 'Coupés']], S.prefs.sound, 'snd')}</div></div>
+    <div class="setrow"><div class="lb">Sons</div>${chipGroup('Sons', [['on', 'Activés'], ['off', 'Coupés']], S.prefs.sound, 'snd')}</div>
+    <div class="setrow"><div class="lb">Glisser pour changer d’écran</div><p class="desc">Sur tablette ou téléphone : un glissement horizontal passe à l’écran voisin (jamais pendant une séance).</p>${chipGroup('Glisser pour changer d’écran', [['on', 'Activé'], ['off', 'Coupé']], S.prefs.swipe, 'swp')}</div></div>
+  <h2>Traduction</h2><div class="grp"><div class="setrow"><div class="lb">Traduire en français</div>
+    <p class="desc">Ajoute un bouton « FR » (touche <kbd>T</kbd>) sur les énoncés et textes en allemand : on traduit ou on masque d’un toucher. Aucun texte n’est envoyé en ligne : la traduction vient de la base ou du traducteur intégré au navigateur.</p>
+    ${chipGroup('Traduire en français', [['off', 'Désactivée'], ['on', 'Activée']], S.prefs.trans, 'trn')}<p class="desc" id="trstat" style="margin-top:10px"></p></div></div>
   <h2>Installer sur iPad</h2><div class="grp"><div class="setrow"><p class="desc">Safari → Partager → « Sur l’écran d’accueil » → Ajouter. Ouvrez ensuite l’app depuis l’icône, puis importez la base ici. Stockage : ${S.mode === 'indexeddb' ? 'IndexedDB (persistant)' : '<b>mémoire seulement</b> (navigation privée ?)'}.</p></div></div>
   <h2>Zone sensible</h2><div class="grp"><div class="setrow"><p class="desc">Efface réponses et progression ; la base est gardée. Exportez une sauvegarde avant.</p><button class="btn ko" id="reset">Effacer la progression</button></div></div>
   <p class="mut" style="margin:22px 0">Manschaft · base hors du dépôt public · ${MOD} K : actions, ? : raccourcis</p></div>`;
@@ -623,7 +699,8 @@ function viewSettings(v) {
   v.querySelector('#exp-all').addEventListener('click', () => exportBackup(true));
   v.querySelector('#exp-prog').addEventListener('click', () => exportBackup(false));
   v.querySelector('#bk').addEventListener('change', e => importBackup(e.target.files[0]));
-  armConfirm(v.querySelector('#rst-ok'), doRestore, { armed: 'Appuyez encore pour remplacer la progression' });
+  armConfirm(v.querySelector('#rst-ok'), doRestore, { armed: 'Appuyez encore pour remplacer la progression', need: () => !!S.pendingRestore && S.pendingRestore.mode === 'replace' });
+  v.querySelectorAll('[data-rm]').forEach(b => b.addEventListener('click', () => { S.pendingRestore.mode = b.dataset.rm; render(); }));
   v.querySelector('#rst-no')?.addEventListener('click', () => { S.pendingRestore = null; render(); });
   v.querySelector('#rep-exp')?.addEventListener('click', () => saveFile(`manschaft-signalements-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(S.reports, null, 2)));
   armConfirm(v.querySelector('#rep-clr'), async () => { S.reports = []; await DB.kvSet('reports', []); toast('Signalements vidés.'); render(); }, { armed: 'Appuyez encore pour vider' });
@@ -633,9 +710,12 @@ function viewSettings(v) {
   v.querySelectorAll('[data-ac]').forEach(b => b.addEventListener('click', () => { S.prefs.accent = b.dataset.ac; savePrefs(); render(); }));
   v.querySelectorAll('[data-nav]').forEach(b => b.addEventListener('click', () => { S.prefs.nav = b.dataset.nav; savePrefs(); render(); }));
   v.querySelectorAll('[data-snd]').forEach(b => b.addEventListener('click', () => { S.prefs.sound = b.dataset.snd; savePrefs(); render(); }));
+  v.querySelectorAll('[data-swp]').forEach(b => b.addEventListener('click', () => { S.prefs.swipe = b.dataset.swp; savePrefs(); render(); }));
+  v.querySelectorAll('[data-trn]').forEach(b => b.addEventListener('click', () => { S.prefs.trans = b.dataset.trn; savePrefs(); render(); }));
+  TR.availability().then(a => { const el = v.querySelector('#trstat'); if (el) el.textContent = a === 'device' ? 'Traducteur de l’appareil : prêt.' : a === 'download' ? 'Traducteur de l’appareil : un modèle sera téléchargé une seule fois à la première traduction.' : 'Traducteur de l’appareil : indisponible ici (Safari / iPad). Seules les traductions fournies par la base s’afficheront.'; });
   armConfirm(v.querySelector('#reset'), async () => {
     await DB.transact([{ store: 'state', clear: true }, { store: 'attempts', clear: true }, { store: 'kv', del: 'run' }]);
-    S.states = new Map(); S.attempts = []; S.run = null; rebuild(); toast('Progression effacée.'); render();
+    S.states = new Map(); S.attempts = []; S.run = null; S.badgesSeen = null; rebuild(); toast('Progression effacée.'); render();
   }, { armed: 'Appuyez encore : tout effacer' });
 }
 
@@ -646,12 +726,13 @@ const overlay = initOverlay({
     { label: 'Séance du jour', icon: 'bolt', run: () => { const p = daily(S.cards, S.states, { n: S.settings.dailyN, maxNew: Math.round(S.settings.dailyN * 0.75), exams: S.settings.exams }); if (p.length) startRun('Séance du jour', p.map(c => c.cid), 'daily'); else toast(S.items.size ? 'Rien à réviser pour l’instant : tout est à jour.' : 'Importez d’abord la base (Réglages).'); } },
     ...NAV.map(([r, l, i]) => ({ label: l, icon: i, run: () => go(r) })),
     ...COURSE_ORDER.map(c => ({ label: `S’entraîner : ${SHORT[c]}`, icon: 'train', run: () => go('train/' + c) })),
+    { label: S.prefs.trans === 'on' ? 'Désactiver la traduction en français' : 'Activer la traduction en français', icon: 'book', run: () => { S.prefs.trans = S.prefs.trans === 'on' ? 'off' : 'on'; savePrefs(); render(); } },
     { label: 'Importer / mettre à jour la base', icon: 'upload', run: () => go('settings') },
     { label: 'Exporter une sauvegarde', icon: 'download', run: () => exportBackup(true) },
   ],
   getShortcuts: () => [
     { group: 'Navigation', rows: NAV.map(([, l], k) => ({ label: l, keys: [MOD, String(k + 1)] })).concat([{ label: 'Actions', keys: [MOD, 'K'] }]) },
-    { group: 'Séance', rows: [{ label: 'Valider / suivant', keys: ['↵'] }, { label: 'Révéler la carte', keys: ['Espace'] }, { label: 'À revoir / Presque / Je savais', keys: ['1', '2', '3'] }, { label: 'Genre der / die / das', keys: ['1', '2', '3'] }, { label: 'Comparer (réponse rédigée)', keys: [MOD, '↵'] }] },
+    { group: 'Séance', rows: [{ label: 'Valider / suivant', keys: ['↵'] }, { label: 'Révéler la carte', keys: ['Espace'] }, { label: 'À revoir / Presque / Je savais', keys: ['1', '2', '3'] }, { label: 'Genre der / die / das', keys: ['1', '2', '3'] }, { label: 'Comparer (réponse rédigée)', keys: [MOD, '↵'] }, { label: 'Traduire / masquer la traduction (si activée)', keys: ['T'] }] },
   ],
 });
 document.addEventListener('keydown', e => {
@@ -660,9 +741,33 @@ document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && /^[1-6]$/.test(e.key)) { e.preventDefault(); go(NAV[+e.key - 1][0]); return; }
   if (e.key === '?' && !e.target.matches('input,textarea')) { overlay.openHelp(); return; }
   // ⌘/Ctrl + Entrée compare la réponse rédigée même si le focus n'est plus dans le champ.
+  if (['run', 'text'].includes(route().r) && S.trToggle && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 't' && !e.target.matches('input,textarea,select')) { e.preventDefault(); S.trToggle(); return; }
   if (route().r === 'run' && (e.metaKey || e.ctrlKey) && e.key === 'Enter') { const c = document.querySelector('#cmp'); if (c) { e.preventDefault(); c.click(); } return; }
   if (route().r === 'run' && keyHandler && !e.metaKey && !e.ctrlKey) keyHandler(e);
 });
+/* ---------------- glisser entre écrans (réglable) ---------------- */
+// Ignoré : depuis un champ, un sélecteur, une zone qui défile en largeur, le bord de l'écran (retour Safari), geste < 70 px, > 700 ms,
+// plutôt vertical, pendant une séance ou un examen, fenêtre ouverte, ou réglage coupé.
+const SWIPE_ORDER = NAV.map(n => n[0]);
+let swipe = null;
+const scrollsX = el => { for (let e = el; e && e !== document.body; e = e.parentElement) { const o = getComputedStyle(e).overflowX; if ((o === 'auto' || o === 'scroll') && e.scrollWidth > e.clientWidth + 1) return true; } return false; };
+document.addEventListener('touchstart', e => {
+  swipe = null;
+  if (S.prefs.swipe === 'off' || e.touches.length !== 1 || overlay.isOpen()) return;
+  const { r, arg } = route(); if (!SWIPE_ORDER.includes(r) || arg) return;
+  const t = e.touches[0]; if (t.clientX < 24 || t.clientX > innerWidth - 24) return;
+  if (e.target.closest('input,textarea,select,[contenteditable],.chips,.kbbar,[role=radiogroup]') || scrollsX(e.target)) return;
+  swipe = { x: t.clientX, y: t.clientY, t: Date.now(), r };
+}, { passive: true });
+document.addEventListener('touchcancel', () => { swipe = null; }, { passive: true });
+document.addEventListener('touchend', e => {
+  if (!swipe) return; const s = swipe; swipe = null;
+  const t = e.changedTouches[0], dx = t.clientX - s.x, dy = t.clientY - s.y;
+  if (Math.abs(dx) < 70 || Date.now() - s.t > 700 || Math.abs(dx) < 1.7 * Math.abs(dy)) return;
+  const cur = route(); if (cur.r !== s.r || cur.arg) return;
+  const i = SWIPE_ORDER.indexOf(s.r) + (dx < 0 ? 1 : -1);
+  if (i >= 0 && i < SWIPE_ORDER.length) go(SWIPE_ORDER[i]);
+}, { passive: true });
 window.addEventListener('hashchange', () => { keyHandler = null; clearInterval(viewSim.h); render(); window.scrollTo(0, 0); });
 let lastW = window.innerWidth;
 window.addEventListener('resize', () => { setWide(); if ((lastW >= 480) !== (window.innerWidth >= 480)) renderNav(route().r); lastW = window.innerWidth; });

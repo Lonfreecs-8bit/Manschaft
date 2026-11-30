@@ -11,3 +11,7 @@ App web installable (PWA) d'entraînement aux examens de L1 S1 Allemand LLCER, p
 - Tests : `node --test`.
 
 Installation : voir [INSTALLATION.md](INSTALLATION.md). Adresse : https://lonfreecs-8bit.github.io/manschaft/
+- Récompenses : XP (juste 12, presque 5), niveaux avec titres, 12 badges déduits de l'historique (écran Progrès), bannières de niveau et de badge, « +XP » au succès.
+- Navigation : glisser horizontalement change d'écran sur tablette/téléphone (réglable ; jamais pendant une séance).
+- Traduction en français (Réglages > Traduction) : bouton « FR » / touche T sur les énoncés et textes en allemand. Les traductions viennent de la base (champs optionnels `q_fr`, `text_fr`) ou du traducteur intégré au navigateur (exécuté sur l'appareil, aucun texte envoyé en ligne ; indisponible dans Safari/iPad pour l'instant). Jamais proposée sur les thèmes/versions ni sur le verso des cartes.
+- Restauration : par défaut **fusion** (rien n'est perdu, idempotente) ; « Remplacer » reste possible.

@@ -113,3 +113,15 @@ a.hstreak:hover { background: var(--s2); }
 /* barre latérale : le raccourci ne déborde plus sur « S'entraîner » */
 .nv .lbl { min-width: 0; white-space: nowrap; }
 .nv kbd { font-size: 12px; padding: 3px 5px; min-width: 0; flex: none; }
+
+/* traduction */
+.trbtn { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line2); background: var(--s2); color: var(--mut); font: 700 16px var(--font); cursor: pointer; }
+.trbtn[aria-pressed="true"] { color: var(--on-acc); background: var(--acc); border-color: transparent; }
+.trbtn kbd { font-size: 12px; padding: 2px 5px; min-width: 0; }
+.trbtn[aria-pressed="true"] kbd { color: inherit; border-color: currentColor; background: none; opacity: .75; }
+@media (hover: none) { .trbtn kbd { display: none; } }
+.trbox { margin: -6px 0 18px; padding: 12px 16px; border-left: 3px solid var(--acc); background: var(--s2); border-radius: 0 12px 12px 0; font-size: 19px; line-height: 1.45; color: var(--tx); white-space: pre-wrap; overflow-wrap: anywhere; }
+.trbox small { display: block; font-size: 14px; margin-bottom: 4px; white-space: normal; }
+.trbox.err { border-left-color: var(--wa); color: var(--mut); font-size: 17px; white-space: normal; }
+.poemtext + .trbox { margin: 0; border-radius: 0 0 12px 12px; border-top: 1px solid var(--line); }
+.row.wrap .chips, .row .chips { margin-bottom: 0; }
