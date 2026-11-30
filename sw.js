@@ -1,9 +1,9 @@
 // Stratégie : on sert le cache tout de suite (rapide, hors-ligne), et on le met à jour en arrière-plan.
 // Une mise à jour du code est donc appliquée au lancement suivant. Changer CACHE force un nettoyage complet.
 // La base de révision n'est jamais téléchargée : elle est importée par l'utilisateur et vit dans IndexedDB.
-const CACHE = 'manschaft-v2';
+const CACHE = 'manschaft-v4';
 const FILES = ['./', 'index.html', 'style.css', 'app.css', 'manifest.json', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png',
-  'app.js', 'db.js', 'scheduler.js', 'stats.js', 'icons.js', 'motion.js', 'fx.js', 'palette.js', 'base.js', 'check.js', 'cards.js', 'plan.js', 'backup.js',
+  'app.js', 'db.js', 'scheduler.js', 'stats.js', 'icons.js', 'motion.js', 'fx.js', 'palette.js', 'base.js', 'check.js', 'cards.js', 'plan.js', 'backup.js', 'badges.js', 'translate.js',
   'fonts/inter-500.woff2', 'fonts/inter-600.woff2', 'fonts/inter-700.woff2'];
 
 self.addEventListener('install', e => {
